@@ -391,6 +391,93 @@
         "note": "2026-11-20 사용자 기준: 본문 덩어리는 위 여백(거버닝·상자·밑선까지)과 아래 여백(출처 줄 글자까지)이 같고, 좌우 여백이 같다(C10: 6px·2px 초과 경고. 아래가 위보다 24px 넘게 비거나 좌우가 12px 넘게 다르면 오류, data-balance-exempt 사유가 있으면 경고)."
       }
     },
+    "nhn_final_report": {
+      "label": "NHN 최종보고형 16:9 — NHN 2026 CDP 최종보고 v1.5 크롬 (2026-12-03 사용자 지정)",
+      "canvas": [
+        960,
+        540
+      ],
+      "title": {
+        "x": 32,
+        "baseline": 35.5,
+        "size": 16.67,
+        "fill": "#2F62F0",
+        "tolerance": 3
+      },
+      "governing": {
+        "box": null,
+        "text_x": 48,
+        "baseline": 76.5,
+        "size": 14.67,
+        "fill": "#1A1A1A",
+        "weight_bold": false,
+        "max_lines": 1,
+        "inner_width": 880,
+        "tolerance": 3,
+        "margin_balance": {
+          "header_bottom": 44,
+          "ink_top_em": 0.78,
+          "ink_bottom_em": 0.16,
+          "tolerance": 4,
+          "note": "제목 막대 아랫선(y44)과 본문 시작(y100) 사이 가운데에 글머리표 거버닝(기준선 76.5)."
+        }
+      },
+      "source": {
+        "baseline": 520,
+        "size": 10,
+        "prefix": "출처",
+        "tolerance": 3
+      },
+      "footer": {
+        "label": {
+          "x": -100,
+          "baseline": -100,
+          "size": 12
+        },
+        "page_number": {
+          "x": 938,
+          "baseline": 22,
+          "anchor": "end"
+        }
+      },
+      "atoms": [
+        {
+          "id": "title-bar",
+          "type": "rect",
+          "x": 21,
+          "y": 15,
+          "w": 3.4,
+          "h": 29
+        }
+      ],
+      "content_zone": [
+        37,
+        100,
+        886,
+        394
+      ],
+      "min_px": {
+        "content": 10.67,
+        "footer": 10
+      },
+      "exempt_layout_keywords": [
+        "cover",
+        "ending",
+        "toc",
+        "section-divider"
+      ],
+      "detect": {
+        "title_baseline": 35.5,
+        "title_size": 16.67
+      },
+      "body_balance": {
+        "tolerance": 6,
+        "lr_tolerance": 2,
+        "error_tolerance": 24,
+        "lr_error_tolerance": 12,
+        "note": "본문(y100–494)은 거버닝 아래와 출처 줄 위 여백이 같고, 좌우 37px로 같다."
+      }
+    },
     "innergen_basic": {
       "label": "이너젠 오리지널 (13:9) — 격자(a)·단색 남색(b) 프레임",
       "canvas": [
