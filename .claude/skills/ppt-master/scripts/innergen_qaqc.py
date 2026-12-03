@@ -782,7 +782,10 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
     # 다시 나왔다. 수준은 qaqc-v21.json `layout_balance.levels`가 정한다.
     lb = rules.get("layout_balance", {})
     if lb.get("enabled", True):
+        # CB08–CB11 (2026-12-03): 개체 안 여백 — 사용자가 한화 최종보고 v3→v4에서 직접
+        # 글자·줄간격·정렬을 고친 기준. CB08(상자 글 채움 60% 미만)만 ERROR.
         levels = {"CB01": "WARN", "CB02": "ERROR", "CB03": "ERROR", "CB05": "WARN", "CB06": "WARN", "CB07": "WARN",
+                  "CB08": "ERROR", "CB09": "WARN", "CB10": "WARN", "CB11": "WARN",
                   **lb.get("levels", {})}
         try:
             import content_balance_check as cb

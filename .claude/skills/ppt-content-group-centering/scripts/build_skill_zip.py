@@ -25,6 +25,7 @@ from pathlib import Path
 SKILL_DIR = Path(__file__).resolve().parents[1]
 REPO = SKILL_DIR.parents[2]
 CHECKER = REPO / ".claude/skills/ppt-master/scripts/content_balance_check.py"
+PPTX_CHECKER = REPO / ".claude/skills/ppt-master/scripts/pptx_fill_check.py"   # imports CHECKER
 
 
 def main() -> int:
@@ -36,7 +37,8 @@ def main() -> int:
         for p in sorted(SKILL_DIR.rglob("*")):
             if p.is_file() and "__pycache__" not in p.parts:
                 zf.write(p, f"{SKILL_DIR.name}/{p.relative_to(SKILL_DIR).as_posix()}")
-        zf.write(CHECKER, f"{SKILL_DIR.name}/scripts/{CHECKER.name}")
+        for f in (CHECKER, PPTX_CHECKER):
+            zf.write(f, f"{SKILL_DIR.name}/scripts/{f.name}")
     print(f"[build_skill_zip] {args.output}")
     return 0
 

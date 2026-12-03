@@ -30,6 +30,18 @@ Finds recurring spacing defects in authored SVG pages, before PPTX export:
   CB07 불필요한 줄바꿈 (premature wrap) — a wrapped line would fit on the line
        above within 95% of the box's free width. `--fix` joins it and keeps the
        block's vertical center. Wide one-line rows (Q1–Q8) are checked too.
+  CB08 개체 안 여백 (under-filled box) — multi-line text fills less than 60% of
+       its box's height (lines × line pitch ÷ box height).
+       Boxes of one row (same top and height) are judged by the fullest one.
+       Fix in the user's order (2026-12-03, 한화 최종보고 v3→v4): body text one
+       step up (8 → 9 pt at a 10-inch slide) when the width allows, line
+       spacing 1.5 lines (PPT 150% = 1.8 × size), then a smaller box.
+  CB09 표 행 여백 (under-filled table row) — a native-table row with
+       multi-line cells whose fullest cell fills less than 50%.
+  CB10 상자 글 작음 (small box text) — multi-line box text below 8 pt
+       (10-inch slide; scaled with the canvas width).
+  CB11 표 단답형 칸 왼쪽 정렬 — every body cell of a native-table column is a
+       short phrase (≤ 2 lines, no sentence ending) but left-aligned: center it.
 
 Gaps are measured on visible glyph bounds, not on text-box bounds: a line's
 ink spans baseline - 0.78em to baseline + 0.12em for Hangul (0.72em / 0.02em
@@ -126,6 +138,9 @@ class Item:
     layer: str = ""                          # data-pptx-layer of the element (master/layout = fixed)
     slot: Optional[ET.Element] = None        # placeholder <g> that carries this element
     anchor: str = ""                         # data-pptx-placeholder-anchor of that slot
+    size: float = 0.0                        # text: largest font size (px)
+    lines: list = field(default_factory=list)  # text: [(baseline, size, text, width), ...]
+    table: Optional[ET.Element] = None       # the data-pptx-native="table" group holding it
 
     @property
     def movable(self) -> bool:
@@ -186,33 +201,39 @@ def _text_item(el, style: dict) -> Optional[Item]:
     size = _f(el.get("font-size") or style.get("font-size"), 16.0)
     anchor = el.get("text-anchor") or style.get("text-anchor") or "start"
     x, y = _f(el.get("x")), _f(el.get("y"))
-    lines: list[tuple[float, float, str]] = []
+    lines: list[tuple[float, float, str, float]] = []
     head = (el.text or "").strip()
     if head:
-        lines.append((x, y, head))
+        lines.append((x, y, head, size))
     cy = y
     for ts in el:
         if _tag(ts) != "tspan":
             continue
         tx = _f(ts.get("x"), x) if ts.get("x") is not None else x
+        positioned = any(ts.get(k) is not None for k in ("x", "y", "dy"))
         if ts.get("y") is not None:
             cy = _f(ts.get("y"))
         elif ts.get("dy") is not None:
             cy += _f(ts.get("dy"))
         t = "".join(ts.itertext()).strip()
-        if t:
-            lines.append((tx, cy, t))
+        tsize = max([_f(s.get("font-size"), size) for s in ts.iter() if s.get("font-size")] or [size])
+        if t and (positioned or not lines):
+            lines.append((tx, cy, t, tsize))
+        elif t:                                  # inline run: same visual line
+            lx, ly, lt, ls = lines[-1]
+            lines[-1] = (lx, ly, lt + t, max(ls, tsize))
     if not lines:
         return None
     x0 = y0 = float("inf")
     x1 = y1 = float("-inf")
-    for lx, ly, t in lines:
+    for lx, ly, t, ls in lines:
         asc, desc = _metrics(t)
-        wdt = _text_width(t, size)
+        wdt = _text_width(t, ls)
         left = lx - wdt if anchor == "end" else lx - wdt / 2 if anchor == "middle" else lx
         x0, x1 = min(x0, left), max(x1, left + wdt)
-        y0, y1 = min(y0, ly - asc * size), max(y1, ly + desc * size)
-    return Item(el, "text", x0, y0, x1, y1, is_text=True, ax=x)
+        y0, y1 = min(y0, ly - asc * ls), max(y1, ly + desc * ls)
+    return Item(el, "text", x0, y0, x1, y1, is_text=True, ax=x, size=max(l[3] for l in lines),
+                lines=[(ly, ls, t, _text_width(t, ls)) for _, ly, t, ls in lines])
 
 
 def collect(root) -> tuple[list[Item], bool]:
@@ -220,11 +241,13 @@ def collect(root) -> tuple[list[Item], bool]:
     items: list[Item] = []
     transformed = False
 
-    def walk(el, style, under_transform, slot=None):
+    def walk(el, style, under_transform, slot=None, table=None):
         nonlocal transformed
         tag = _tag(el)
         if slot is None and el.get("data-pptx-placeholder") is not None:
             slot = el
+        if table is None and (el.get("data-pptx-native") or "").strip() == "table" and tag == "g":
+            table = el
         if tag in ("defs", "metadata", "style", "clipPath", "mask", "symbol"):
             return
         st = dict(style)
@@ -239,6 +262,7 @@ def collect(root) -> tuple[list[Item], bool]:
             it = _text_item(el, st)
             if it:
                 _tag_item(it, el, slot)
+                it.table = table
                 items.append(it)
             return
         if tag == "rect":
@@ -264,8 +288,9 @@ def collect(root) -> tuple[list[Item], bool]:
             transformed = True  # bounds unknown; containers holding paths are skipped
         if items and items[-1].el is el:
             _tag_item(items[-1], el, slot)
+            items[-1].table = table
         for ch in el:
-            walk(ch, st, tr, slot)
+            walk(ch, st, tr, slot, table)
 
     walk(root, {}, False)
     return items, transformed
@@ -717,6 +742,183 @@ def analyse_card(c: Item, items: list[Item], page: str) -> list[Finding]:
     return out
 
 
+# ---- CB08–CB11: text fill inside boxes and table rows (2026-12-03) ----------
+# Calibrated on the user's own edits of 한화에어로 최종보고 v3.0 → v4.0: boxes
+# whose text filled 41–57% of the inner height went to 70–87% by raising the
+# body text to 8–9 pt and the line spacing to 1.5 lines (PPT 150% = 1.8 × size);
+# multi-line table rows went from 36–49% to 52–55%; short table cells became
+# centered. Fill = (lines × line pitch) / box height.
+BOX_FILL_MIN = 0.60                     # CB08: fullest box of a row of same-size boxes
+TABLE_FILL_MIN = 0.50                   # CB09: fullest cell of a multi-line table row
+FILL_GOAL = 0.75                        # what the suggestion aims for
+BOX_PITCH = 1.8                         # 1.5 lines in PowerPoint (single line = 1.2 × size)
+BODY_MIN_PT = 8.0                       # CB10: at a 10-inch (960 px) slide; scales with canvas width
+BODY_STEP_PT = 9.0                      # first step up when the box has room
+BOX_INSET_Y = 0.0                       # fill is judged on the whole box height (calibration basis)
+BOX_INSET_X = 9.6                       # PPT default left/right inset (7.2 pt)
+SENTENCE_END = ("다", "다.", ".", "요", "요.", "함", "음")
+SHORT_CELL_MAX = 0.90                   # CB11: widest line ≤ 90% of the column (else alignment shows no gap)
+
+
+def _box_lines(texts: list[Item]) -> list[tuple[float, float, str, float]]:
+    lines = sorted((l for t in texts for l in t.lines), key=lambda l: l[0])
+    out: list[tuple[float, float, str, float]] = []
+    for l in lines:                              # two texts on one baseline (label + value) = one line
+        if out and abs(l[0] - out[-1][0]) <= 0.35 * l[1]:
+            b, s, t, w = out[-1]
+            out[-1] = (b, max(s, l[1]), t + " " + l[2], w + l[3])
+        else:
+            out.append(l)
+    return out
+
+
+def _fill_of(lines, h: float) -> tuple[float, float]:
+    """(fill, pitch) of a stack of baselines in a box of height h."""
+    n = len(lines)
+    if n < 2:
+        return 0.0, 0.0
+    pitch = (lines[-1][0] - lines[0][0]) / (n - 1)
+    inner = max(1.0, h - 2 * BOX_INSET_Y)
+    return n * pitch / inner, pitch
+
+
+def _suggest(lines, box: Item, scale: float, floor_px: float) -> str:
+    """User's order: bigger body text (if the width allows) → 1.5-line spacing → smaller box."""
+    size = max(l[1] for l in lines)
+    n = len(lines)
+    inner = max(1.0, box.h - 2 * BOX_INSET_Y)
+    free_w = max(1.0, box.w - 2 * BOX_INSET_X)
+    widest = max(l[3] for l in lines)
+    new = size
+    for target in (BODY_STEP_PT * scale / 0.75, floor_px):
+        if target > new and widest * target / size <= free_w:
+            new = target
+            break
+    pitch = min(BOX_PITCH * new, inner * FILL_GOAL / n)
+    pitch = max(pitch, 1.2 * new)
+    fill = n * pitch / inner
+    pt = lambda px: f"{px * 0.75:.1f}".rstrip("0").rstrip(".")
+    steps = []
+    if new > size + 0.1:
+        steps.append(f"글자 {pt(size)}→{pt(new)}pt")
+    steps.append(f"줄간격 {pitch / new:.2f}배(1.5줄=1.8배)")
+    tail = "" if fill >= BOX_FILL_MIN else ", 그래도 남으면 상자 높이를 줄여 본문 영역에 돌려주세요"
+    return " · ".join(steps) + f"로 약 {min(fill, 1.0):.0%}" + tail
+
+
+def _table_meta(table: ET.Element) -> Optional[dict]:
+    meta = next((m for m in table if _tag(m) == "metadata"), None)
+    try:
+        return json.loads(meta.text or "") if meta is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _left_short_columns(table: ET.Element) -> list[int]:
+    """CB11: body columns left-aligned although every cell is a short phrase (≤ 2 lines, no sentence)."""
+    meta = _table_meta(table)
+    if not meta:
+        return []
+    rows = meta.get("rows") or []
+    out = []
+    for j in range(max((len(r) for r in rows), default=0)):
+        cells = [r[j] for r in rows if j < len(r) and isinstance(r[j], dict)]
+        texts = [["".join(run.get("text", "") for run in p.get("runs", [])).strip()
+                  for p in c.get("paragraphs", [])] for c in cells]
+        texts = [[s for s in t if s] for t in texts]
+        filled = [(c, t) for c, t in zip(cells, texts) if t]
+        if len(filled) < 2:
+            continue
+        aligns = {(p.get("align") or c.get("align") or meta.get("style", {}).get("align") or "l")
+                  for c, _ in filled for p in c.get("paragraphs", [])}
+        if aligns != {"l"}:
+            continue
+        widths = meta.get("column_widths") or []
+        size = float((meta.get("style") or {}).get("font_size") or 12)
+        pad = (meta.get("style") or {}).get("padding") or {}
+        free = (float(widths[j]) - float(pad.get("left", 6)) - float(pad.get("right", 6))) if j < len(widths) else 0.0
+        widest = max(_text_width(s, size) for _, t in filled for s in t)
+        if (all(len(t) <= 2 and not any(s.endswith(SENTENCE_END) for s in t) for _, t in filled)
+                and (free <= 0 or widest <= SHORT_CELL_MAX * free)):
+            out.append(j + 1)
+    return out
+
+
+def analyse_text_fill(items: list[Item], cw: float, ch: float, page: str) -> list[Finding]:
+    """CB08 box text under-fills its box · CB09 multi-line table row under-filled ·
+    CB10 multi-line box text below the body floor · CB11 short table cells left-aligned.
+    Boxes of one row (same top and height) share their height, so the row is judged
+    by its fullest box and the suggestion keeps one typography for the whole row."""
+    scale = cw / 960.0
+    floor_px = BODY_MIN_PT * scale / 0.75
+    boxes = [c for c in items if c.kind == "rect" and c.fill not in ("NONE", "TRANSPARENT")
+             and c.w >= 40 * scale and c.h >= 26 * scale
+             and not (c.w >= cw * 0.9 and c.h >= ch * 0.5) and not c.el.get("data-balance-exempt")]
+    owner: dict[int, Item] = {}
+    for t in items:
+        if not t.is_text or not t.lines:
+            continue
+        holders = [c for c in boxes if t.inside(c) and (c.table is t.table)]
+        if holders:
+            owner[id(t)] = min(holders, key=lambda c: c.w * c.h)
+    per_box: dict[int, list[Item]] = {}
+    for t in items:
+        if id(t) in owner:
+            per_box.setdefault(id(owner[id(t)]), []).append(t)
+    row_h: dict[int, list[float]] = {}
+    for c in boxes:
+        if c.table is not None and id(c.table) not in row_h:
+            row_h[id(c.table)] = [float(h) for h in ((_table_meta(c.table) or {}).get("row_heights") or [])]
+    rows: dict[tuple, list[tuple[Item, list]]] = {}
+    for c in boxes:
+        texts = per_box.get(id(c))
+        if not texts:
+            continue
+        if c.table is not None and row_h.get(id(c.table)) and not any(abs(c.h - h) <= 1.5 for h in row_h[id(c.table)]):
+            continue                         # merged cell spanning rows
+        if any(o is not c and id(o) in per_box and o.inside(c) and o.w * o.h < 0.9 * c.w * c.h for o in boxes):
+            continue                         # a panel around smaller text boxes, not a text box
+        key = (id(c.table) if c.table is not None else 0, round(c.y0 / 1.5), round(c.h / 1.5))
+        rows.setdefault(key, []).append((c, _box_lines(texts)))
+    out: list[Finding] = []
+    small = 0
+    for (tid, _, _), members in rows.items():
+        multi = [(c, ls) for c, ls in members if len(ls) >= 2]
+        if not multi:
+            continue
+        small += sum(1 for _, ls in multi if min(l[1] for l in ls) < floor_px - 0.05)
+        fills = [(_fill_of(ls, c.h)[0], c, ls) for c, ls in multi]
+        best, c, ls = max(fills, key=lambda f: f[0])
+        limit = TABLE_FILL_MIN if tid else BOX_FILL_MIN
+        if best >= limit:
+            continue
+        x0 = min(m.x0 for m, _ in members)
+        x1 = max(m.x1 for m, _ in members)
+        box = (round(x0, 1), round(c.y0, 1), round(x1 - x0, 1), round(c.h, 1))
+        what = (f"표 행(높이 {c.h:g}px) 여러 줄 칸" if tid else
+                f"상자 {len(members)}개(같은 줄, 높이 {c.h:g}px)" if len(members) > 1 else f"상자(높이 {c.h:g}px)")
+        sample = ls[0][2][:14]
+        out.append(Finding("CB09" if tid else "CB08", page, box, 0.0, 0.0,
+                           note=f"{what} 글이 상자 높이의 {best:.0%}만 채움('{sample}…') — "
+                                + _suggest(ls, c, scale, floor_px)))
+    if small:
+        out.append(Finding("CB10", page, (0, 0, round(cw, 1), round(ch, 1)), 0.0, 0.0,
+                           note=f"여러 줄 상자 글 {small}곳이 {BODY_MIN_PT * scale:g}pt 미만 — 본문은 "
+                                f"{BODY_MIN_PT * scale:g}pt 이상, 칸이 남으면 {BODY_STEP_PT * scale:g}pt"))
+    seen = set()
+    for t in items:
+        tb = t.table
+        if tb is None or id(tb) in seen:
+            continue
+        seen.add(id(tb))
+        cols = _left_short_columns(tb)
+        if cols and not re.search(r"toc|목차", (tb.get("id") or "") + " " + page, re.I):
+            out.append(Finding("CB11", page, (0, 0, 0, 0), 0.0, 0.0,
+                               note=f"표 '{tb.get('id') or ''}' {', '.join(map(str, cols))}열: 단답형 칸이 왼쪽 정렬 — "
+                                    "가운데 정렬(문장형 칸만 왼쪽)"))
+    return out
+
+
 def _native_table_bottom(root) -> Optional[float]:
     """Lowest edge of the native tables on a page (metadata y + height), or None."""
     bottoms = []
@@ -899,10 +1101,12 @@ def check_file(path: Path, fix: bool, template: bool = False) -> list[Finding]:
             findings.append(Finding("CB04", path.name, (0, 0, round(cw, 1), round(ch, 1)), 0.0, 0.0,
                                     note="목차가 표가 아님 — 목차 템플릿의 표(data-pptx-native=\"table\", "
                                          "셀 valign ctr, 행이 바닥선까지)로 바꾸고 --native-objects로 내보내세요"))
-    elif not any(r in role.lower() for r in NO_BODY_ROLES) and not root.get("data-balance-exempt"):
-        f = analyse_page_bottom(items, cw, ch, path.name, _path_bottoms(root, ch))
-        if f:
-            findings.append(f)
+    elif not any(r in role.lower() for r in NO_BODY_ROLES):
+        if not root.get("data-balance-exempt"):
+            f = analyse_page_bottom(items, cw, ch, path.name, _path_bottoms(root, ch))
+            if f:
+                findings.append(f)
+        findings.extend(analyse_text_fill(items, cw, ch, path.name))
     changed = False
     if not template:
         # Row bands count here: a wide one-line box (Q1–Q8 rows) can still wrap too early.
@@ -990,6 +1194,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"[content_balance] {len(files)} pages · CB01 {sum(f.code == 'CB01' for f in all_f)} · "
           f"CB02 {sum(f.code == 'CB02' for f in all_f)} · CB03 {sum(f.code == 'CB03' for f in all_f)} · "
           f"CB04 {sum(f.code == 'CB04' for f in all_f)} · "
+          + "".join(f"{c} {sum(f.code == c for f in all_f)} · " for c in ("CB08", "CB09", "CB10", "CB11")) +
           f"fixed {len(all_f) - open_n} · open {open_n} · exempt {len(exempt)}")
     if args.json:
         args.json.write_text(json.dumps([{k: v for k, v in f.__dict__.items() if k != "items"} for f in all_f],
