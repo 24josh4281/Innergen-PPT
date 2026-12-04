@@ -786,6 +786,7 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
         # 글자·줄간격·정렬을 고친 기준. CB08(상자 글 채움 60% 미만)만 ERROR.
         levels = {"CB01": "WARN", "CB02": "ERROR", "CB03": "ERROR", "CB05": "WARN", "CB06": "WARN", "CB07": "WARN",
                   "CB08": "ERROR", "CB09": "WARN", "CB10": "WARN", "CB11": "WARN",
+                  "CB12": "ERROR",  # 2026-12-04 사용자: 같은 개체는 같은 글자 크기
                   **lb.get("levels", {})}
         try:
             import content_balance_check as cb
