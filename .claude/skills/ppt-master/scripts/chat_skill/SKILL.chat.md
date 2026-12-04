@@ -34,7 +34,7 @@ and ask once for the rest:
 
 | Item | Options |
 |---|---|
-| Family | `innergen_basic` = 이너젠 오리지널 (컨설팅 보고서·제안서, 13:9, IBM Plex Sans KR) · `innergen_lecture` = 이너젠 뉴 · 교육/강의 유형 (13:9, Pretendard) · `innergen_business` = 이너젠 뉴 · 사업/회사 소개 유형 (컨설팅 보고 포함, 16:9, IBM Plex Sans KR) · `innercarry` = 이너캐리 (제품, 4:3, IBM Plex Sans KR). Show users these display names; keep the ids internal. |
+| Family | `innergen_basic` = 이너젠 네이비 헤더 (보고서·제안서, 13:9, IBM Plex Sans KR; 옛 이름 오리지널) · `innergen_final_report` = 이너젠 블루 바 (OCI·에어로 최종보고 발표 판형, 16:9, Pretendard) · `innergen_business` = 이너젠 라임 포인트 (16:9, IBM Plex Sans KR; 옛 이름 뉴 · 사업/회사 소개) · `innergen_lecture` = 이너젠 다크 커버 (13:9, Pretendard; 옛 이름 뉴 · 교육/강의) · `innercarry` = 이너캐리 (제품, 4:3, IBM Plex Sans KR). Show users these display names; keep the ids internal. |
 | Deck type | lecture · handout · seminar · proposal · kickoff · weekly · biweekly · monthly · diagnosis · interim · final · briefing · benchmark · insight |
 | Business type | `cdp_disclosure` CDP·기후공시 · `regulatory` 규제 대응 · `reduction` 감축사업·상쇄 · `inventory` 온실가스 인벤토리 · `lca_product` LCA·제품 탄소 · `climate_risk` 기후리스크·시나리오 · `esg_rating` ESG 평가 대응 · `climate_education` 기후·ESG 교육 · `climate_tech` 기후테크·소셜벤처 |
 | Size | page count or talk length |
@@ -44,12 +44,13 @@ must-have content (`references/content-requirements-v25.md`). Record both in
 `design_spec.md` as `deck_type` and `innergen_business_type`. If the work spans
 two business types, pick the main one and give the other one chapter.
 
-"이너젠" alone (이너젠 디자인/스타일/장표/PPT/양식) or "이너젠 오리지널" means
-`innergen_basic` — the default; do not recommend 뉴비즈 (`innergen_business`) for it.
-Switch only when the user names 뉴비즈·사업/회사 소개 (`innergen_business`),
-뉴 교육/강의 (`innergen_lecture`) or 이너캐리 (`innercarry`).
-"이너젠 뉴" or "소개자료" alone is ambiguous between `innergen_lecture` (이너젠 뉴 · 교육/강의) and
-`innergen_business` (이너젠 뉴 · 사업/회사 소개): ask which type. Never alias the two.
+"이너젠" alone (이너젠 디자인/스타일/장표/PPT/양식), "이너젠 네이비 헤더" or the old name
+"이너젠 오리지널" means `innergen_basic` — the default; do not recommend 라임 포인트/뉴비즈
+(`innergen_business`) for it. Switch only when the user names 블루 바·최종보고형·OCI/에어로 최종보고형
+(`innergen_final_report`), 라임 포인트·사업소개형·뉴비즈·사업/회사 소개 (`innergen_business`),
+다크 커버·교육형·뉴 교육/강의 (`innergen_lecture`) or 이너캐리 (`innercarry`).
+"이너젠 뉴" or "소개자료" alone is ambiguous between `innergen_lecture` (이너젠 다크 커버) and
+`innergen_business` (이너젠 라임 포인트): ask which type. Never alias the two.
 
 Sources: cite public material only (정부·금융위·KSSB·ISSB·공시된 통합/지속가능경영보고서
 등). Never name INNerGEN internal material or CDP responses as a source; CDP figures
@@ -115,7 +116,7 @@ whole deck. Apply every such reply to `outline.md` (user wording replaces
 yours; additions become that page's content, or a one-line reason when they
 would need a new page or unsourced facts) and re-run the check before drawing.
 
-Layout ids — 이너젠 오리지널 (`innergen_basic`). It ships frame layouts only, in
+Layout ids — 이너젠 네이비 헤더 (`innergen_basic`). It ships frame layouts only, in
 four frames; pick ONE frame per deck and never mix them:
 
 | Frame | Cover | TOC (3/4/5 chapters) | Chapter | Content | Ending |
@@ -141,7 +142,15 @@ top-right 784–1040 × 0–50 area is reserved for a client logo the user suppl
 navy bold. The v34 NewBiz rules (centered governing, lime/blue headers) do not
 apply to this family.
 
-Layout ids — 이너젠 뉴 · 이너캐리. All three families carry the same set, except `02_toc`, which
+Layout ids — 이너젠 블루 바 (`innergen_final_report`). Five layouts: `01_cover`,
+`02_toc_part` (PART n + 장/세부 내용/쪽 table with merged chapter cells; reuse it as every
+chapter divider with only the current chapter blue), `03a_content`, `03b_content_table`,
+`04_ending`. Header = blue bar + `1. 장명  -  (1) 절 : 주제` (장명 in a #2F62F0 tspan), two
+`•` governing lines (`{{KEY_MESSAGE}}`, `{{KEY_MESSAGE_2}}`), body 38–922 × 108–512 drawn
+with native tables, source at y530. Structures are drawn inside `{{CONTENT_AREA}}`; the
+v34 NewBiz rules do not apply.
+
+Layout ids — 이너젠 라임 포인트 · 다크 커버 · 이너캐리. All three families carry the same set, except `02_toc`, which
 exists only in `innergen_lecture` (the other two use `02b_toc_pages`).
 
 - Frame: `01_cover`, `02_toc`, `02b_toc_pages`, `02c_section_divider`,

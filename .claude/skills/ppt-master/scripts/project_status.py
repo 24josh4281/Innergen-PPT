@@ -47,9 +47,11 @@ STATUS_LABEL = {
 }
 STATUS_ORDER = ["active", "waiting", "reexport", "stalled", "done"]
 FAMILY_LABEL = {
-    "innergen_basic": "이너젠 오리지널",
-    "innergen_business": "이너젠 뉴비즈",
-    "innergen_lecture": "이너젠 교육",
+    "innergen_basic": "이너젠 네이비 헤더",
+    "innergen_final_report": "이너젠 블루 바",
+    "nhn_final_report": "이너젠 블루 바(NHN)",
+    "innergen_business": "이너젠 라임 포인트",
+    "innergen_lecture": "이너젠 다크 커버",
     "innercarry": "이너캐리",
 }
 MARKERS = ("svg_output", "exports", "spec_lock.md", "design_spec.md", "build", "project_meta.json")

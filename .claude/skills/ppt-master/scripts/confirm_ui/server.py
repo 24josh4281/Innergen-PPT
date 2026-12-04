@@ -744,29 +744,37 @@ def _read_decks_index() -> dict:
 # arbitrary index keys from leaking into the front-end overlay.
 _TEMPLATE_DEFAULT_FIELDS = {'mode', 'visual_style', 'delivery_purpose', 'template_adherence'}
 
-# Human-readable card titles for the INNerGEN families (user decision
-# 2026-10-21). Deck ids stay unchanged; only the shown label differs.
+# Human-readable card titles for the INNerGEN families (user decisions
+# 2026-10-21, renamed by colour/shape 2026-12-04; 블루 바 = the OCI·Aero final-report
+# family added the same day). Deck ids stay unchanged; only the shown label differs.
 _DECK_DISPLAY_LABELS = {
     'innergen': {
-        'label': 'INNerGEN Original',
-        'label_en': 'INNerGEN Original',
-        'label_ja': 'INNerGEN Original',
-        'label_zh': 'INNerGEN Original',
-        'label_ko': '이너젠 오리지널 (컨설팅 보고서 13:9)',
+        'label': 'INNerGEN Consulting',
+        'label_en': 'INNerGEN Consulting',
+        'label_ja': 'INNerGEN Consulting',
+        'label_zh': 'INNerGEN Consulting',
+        'label_ko': '이너젠 네이비 헤더 (보고서·제안서 13:9)',
     },
-    'innergen_lecture': {
-        'label': 'INNerGEN New · Education',
-        'label_en': 'INNerGEN New · Education',
-        'label_ja': 'INNerGEN New · Education',
-        'label_zh': 'INNerGEN New · Education',
-        'label_ko': '이너젠 뉴 · 교육/강의 (13:9)',
+    'innergen_final_report': {
+        'label': 'INNerGEN Final Report',
+        'label_en': 'INNerGEN Final Report',
+        'label_ja': 'INNerGEN Final Report',
+        'label_zh': 'INNerGEN Final Report',
+        'label_ko': '이너젠 블루 바 (최종보고 16:9)',
     },
     'innergen_business': {
-        'label': 'INNerGEN New · Business',
-        'label_en': 'INNerGEN New · Business',
-        'label_ja': 'INNerGEN New · Business',
-        'label_zh': 'INNerGEN New · Business',
-        'label_ko': '이너젠 뉴 · 사업/회사 소개 (16:9)',
+        'label': 'INNerGEN Business Intro',
+        'label_en': 'INNerGEN Business Intro',
+        'label_ja': 'INNerGEN Business Intro',
+        'label_zh': 'INNerGEN Business Intro',
+        'label_ko': '이너젠 라임 포인트 (사업소개 16:9)',
+    },
+    'innergen_lecture': {
+        'label': 'INNerGEN Education',
+        'label_en': 'INNerGEN Education',
+        'label_ja': 'INNerGEN Education',
+        'label_zh': 'INNerGEN Education',
+        'label_ko': '이너젠 다크 커버 (교육 13:9)',
     },
     'innercarry': {
         'label': 'INNerCarry',

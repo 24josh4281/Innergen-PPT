@@ -46,8 +46,8 @@ DEFAULT_OUT = REPO_ROOT / "OUTPUTS" / "claude-chat-skill"
 
 ENTRY_SCRIPTS = ("svg_to_pptx.py", "svg_quality_checker.py", "innergen_qaqc.py", "innergen_story_check.py",
                  "content_balance_check.py", "toc_builder.py", "content_diagrams.py", "patch_theme_fonts.py")
-FAMILIES = ("innergen_basic", "innergen_lecture", "innergen_business", "innercarry")
-# innergen_basic (이너젠 오리지널) keeps its original template folder name.
+FAMILIES = ("innergen_basic", "innergen_final_report", "innergen_lecture", "innergen_business", "innercarry")
+# innergen_basic (이너젠 네이비 헤더, 옛 이름 오리지널) keeps its original template folder name.
 DECK_DIRS = {"innergen_basic": "innergen"}
 STYLE_DOCS = (
     "design-standard-v17.md", "design-standard-v17.json",
@@ -141,7 +141,7 @@ def build(out_dir: Path) -> Path:
     # The same skill as a plugin, for workspaces whose upload page takes plugins
     # (.claude-plugin/plugin.json + skills/<name>/) instead of bare skills.
     manifest = {"name": SKILL_NAME, "version": "1.0.0",
-                "description": "이너젠·이너캐리 스타일 편집 가능 PPTX 장표 (이너젠 오리지널·뉴·이너캐리)"}
+                "description": "이너젠·이너캐리 스타일 편집 가능 PPTX 장표 (이너젠 네이비 헤더·블루 바·라임 포인트·다크 커버·이너캐리)"}
     with zipfile.ZipFile(out_dir / f"{SKILL_NAME}-plugin.zip", "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(".claude-plugin/plugin.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
         for path in files:

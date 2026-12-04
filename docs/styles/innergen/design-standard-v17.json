@@ -25,8 +25,12 @@
  },
  "profiles": {
   "innergen_basic": {
-   "label": "이너젠 오리지널 (컨설팅 보고서 13:9)",
+   "label": "이너젠 네이비 헤더 (보고서·제안서 13:9)",
    "aliases": [
+   "이너젠 컨설팅형",
+   "네이비 헤더",
+   "이너젠 오리지널",
+   "오리지널",
     "이너젠 기본"
    ],
    "font": "IBM Plex Sans KR",
@@ -226,8 +230,11 @@
    }
   },
   "innergen_business": {
-   "label": "이너젠 뉴 · 사업/회사 소개 (16:9)",
+   "label": "이너젠 라임 포인트 (사업소개 16:9)",
    "aliases": [
+   "이너젠 사업소개형",
+   "라임 포인트",
+   "이너젠 뉴 · 사업/회사 소개",
     "이너젠 사업소개서",
     "이너젠 회사소개",
     "이너젠 뉴비즈",
@@ -392,9 +399,202 @@
     "rule": "병렬 비교는 같은 높이의 연두/파랑 제목 띠, 흰 근거 패널과 얇은 회색 선. 실제 순서가 있는 절차만 화살표로 연결. 로고는 현재 사용 허용 자료만 사용."
    }
   },
-  "innergen_lecture": {
-   "label": "이너젠 뉴 · 교육/강의 (13:9)",
+  "innergen_final_report": {
+   "label": "이너젠 블루 바 (최종보고 16:9)",
    "aliases": [
+   "이너젠 최종보고형",
+   "블루 바",
+   "블루바",
+    "최종보고형",
+    "이너젠 최종보고",
+    "OCI 최종보고형",
+    "에어로 최종보고형",
+    "한화에어로 최종보고형",
+    "CDP 최종보고형",
+    "결과보고 발표형"
+   ],
+   "font": "Pretendard",
+   "fallback": "Malgun Gothic",
+   "canvas": "ppt169s",
+   "canvas_pt": [
+    720,
+    405
+   ],
+   "canvas_px": [
+    960,
+    540
+   ],
+   "source_ids": [
+    "OCI_CDP_최종보고·감점벤치마킹·KSSB매칭_v21.pptx (2026-12-01 송부본, 720×405pt)",
+    "Hanwha_Aerospace_CDP_최종보고·감점벤치마킹·KSSB매칭_v20.pptx (2026-12-01 송부본)",
+    "CDP-KSSB/pipeline/decks/oci_final/svgkit.py (본문 장표 크롬)"
+   ],
+   "colors": {
+    "primary": "#2F62F0",
+    "accent": "#518FFF",
+    "background": "#FFFFFF",
+    "text": "#000000",
+    "muted": "#595959",
+    "panel": "#D6E2FB",
+    "border": "#BFBFBF",
+    "alert": "#C00000"
+   },
+   "extra_colors": {
+    "pale": "#EEF3FE",
+    "positive": "#2E7D32",
+    "positive_fill": "#E8F5E9",
+    "alert_fill": "#FDECEC",
+    "amber": "#E07B00",
+    "neutral_series": "#A6A6A6",
+    "source": "#808080",
+    "navy": "#0F243F"
+   },
+   "frame": "final_report",
+   "safe_margin_pt": 28.5,
+   "cover_title_pt": 24,
+   "zones_pt": {
+    "title": [
+     25.5,
+     12.0,
+     660.0,
+     18.0
+    ],
+    "governing": [
+     37.5,
+     40.5,
+     652.5,
+     31.5
+    ],
+    "body": [
+     28.5,
+     81.0,
+     663.0,
+     303.0
+    ],
+    "source": [
+     28.5,
+     390.0,
+     660.0,
+     10.5
+    ],
+    "page": [
+     675.0,
+     7.5,
+     28.5,
+     13.5
+    ]
+   },
+   "decoration_pt": {
+    "title_bar": [
+     15.75,
+     9.75,
+     3.0,
+     22.5
+    ]
+   },
+   "source_geometry": "2026-12-01 OCI v21·한화에어로 v20 최종보고(720×405pt): 파란 막대(21,13,4×30px)+'장. 장명  -  (n) 절 : 주제' 17px(장명 #2F62F0), 글머리표 거버닝 두 줄 14px(기준선 68·89), 본문 38–922×108–512, 출처 8.5px 기준선 530, 쪽 번호 오른쪽 위(938,24) 11px #A6A6A6. 목차·간지는 PART n + 장/세부 내용/쪽 표(66,152, 510×345, 11px) + 오른쪽 아이소메트릭 그림.",
+   "template_note": "OCI·한화에어로스페이스 2026 CDP 최종보고 판형(2026-12-04 사용자 지정으로 다섯 번째 디자인). 템플릿은 scripts/build_innergen_final_report_templates.py가 만든다. 사업소개형의 v34 연두/파랑 규칙은 적용하지 않는다.",
+   "zones_px": {
+    "title": [
+     34.0,
+     16.0,
+     880.0,
+     24.0
+    ],
+    "governing": [
+     50.0,
+     54.0,
+     870.0,
+     42.0
+    ],
+    "body": [
+     38.0,
+     108.0,
+     884.0,
+     404.0
+    ],
+    "source": [
+     38.0,
+     520.0,
+     880.0,
+     14.0
+    ],
+    "page": [
+     900.0,
+     10.0,
+     38.0,
+     18.0
+    ]
+   },
+   "text_colors": {
+    "title": "#000000",
+    "page": "#A6A6A6",
+    "governing": "#000000",
+    "body": "#000000",
+    "table": "#000000",
+    "source": "#808080"
+   },
+   "typography_pt_overrides": {
+    "report_reading": {
+     "title": 12.75,
+     "governing": 10.5,
+     "body": 10.5,
+     "table": 9,
+     "subheading": 10.5,
+     "note": 8.25,
+     "source": 6.4,
+     "page": 8.25
+    },
+    "presentation": {
+     "title": 12.75,
+     "governing": 10.5,
+     "body": 10.5,
+     "table": 9,
+     "subheading": 10.5,
+     "note": 8.25,
+     "source": 6.4,
+     "page": 8.25
+    },
+    "education_lecture": {
+     "title": 12.75,
+     "governing": 10.5,
+     "body": 10.5,
+     "table": 9,
+     "subheading": 10.5,
+     "note": 8.25,
+     "source": 6.4,
+     "page": 8.25
+    },
+    "education_handout": {
+     "title": 12.75,
+     "governing": 10.5,
+     "body": 10.5,
+     "table": 9,
+     "subheading": 10.5,
+     "note": 8.25,
+     "source": 6.4,
+     "page": 8.25
+    },
+    "proposal": {
+     "title": 12.75,
+     "governing": 10.5,
+     "body": 10.5,
+     "table": 9,
+     "subheading": 10.5,
+     "note": 8.25,
+     "source": 6.4,
+     "page": 8.25
+    }
+   },
+  "density_default": "standard",
+   "template": ".claude/skills/ppt-master/templates/decks/innergen_final_report/"
+  },
+  "innergen_lecture": {
+   "label": "이너젠 다크 커버 (교육 13:9)",
+   "aliases": [
+   "이너젠 교육형",
+   "다크 커버",
+   "이너젠 뉴 · 교육/강의",
     "이너젠 교육·강의(블루)",
     "이너젠 소개자료 스타일(2026-10 서강대 특강 자료)",
     "이너젠 강의자료",
@@ -594,7 +794,11 @@
    }
   },
   "innercarry": {
-   "label": "이너캐리",
+   "label": "이너캐리 (4:3)",
+  "aliases": [
+   "이너캐리",
+   "INNerCarry"
+  ],
    "font": "IBM Plex Sans KR",
    "fallback": "Malgun Gothic",
    "canvas": "ppt43",
@@ -3501,7 +3705,8 @@
    "bundled": ".claude/skills/ppt-master/assets/fonts/Pretendard/",
    "license": "SIL OFL 1.1",
    "default_for": [
-    "innergen_lecture"
+    "innergen_lecture",
+    "innergen_final_report"
    ],
    "source": "https://github.com/orioncactus/pretendard"
   },
@@ -3796,6 +4001,7 @@
  "template_families_v22": {
   "innergen_lecture": "ppt139 1040×720 · Pretendard · 70 layouts (v23: s24–s42, v24: s43–s58 추가) · .claude/skills/ppt-master/templates/decks/innergen_lecture/",
   "innergen_business": "ppt169s 960×540 · IBM Plex Sans KR · 69 layouts (v23: s24–s42, v24: s43–s58 추가) (02_toc 없음) · .claude/skills/ppt-master/templates/decks/innergen_business/",
+  "innergen_final_report": "ppt169s 960×540 · Pretendard · 5 layouts (표지·PART 목차/간지·본문·본문 표·맺음) · .claude/skills/ppt-master/templates/decks/innergen_final_report/",
   "innercarry": "ppt43 1024×768 · IBM Plex Sans KR · 69 layouts (v23: s24–s42, v24: s43–s58 추가) · .claude/skills/ppt-master/templates/decks/innercarry/",
   "shared_tokens": "세 계열의 레이아웃은 같은 파일명·슬롯 토큰을 쓴다. 레이아웃 키 접두어: innergen-intro- / innergen-biz- / innercarry-"
  }

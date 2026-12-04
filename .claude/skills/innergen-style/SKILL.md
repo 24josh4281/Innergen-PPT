@@ -22,16 +22,22 @@ All paths below are repository-root relative.
 ## 0. v17 named design standard (read first)
 
 Read `docs/styles/innergen/design-standard-v17.md` and its JSON before older
-visual defaults. Its four current families are `innergen_basic`,
+visual defaults. Its five current families are `innergen_basic`,
+`innergen_final_report` (OCI·한화에어로스페이스 2026 CDP final-report chrome,
+16:9, Pretendard; deck template `.claude/skills/ppt-master/templates/decks/innergen_final_report/`),
 `innergen_business` (260929 company introduction, 16:9), `innergen_lecture`
 (v4.2 blue education/lecture, 13:9, Pretendard — what the user called
 "이너젠 소개자료 스타일(지금 자료)" for the 2026-10 Sogang deck; reusable deck
 template `.claude/skills/ppt-master/templates/decks/innergen_lecture/`), and
 `innercarry` (260916 v4.1 product sections, 4:3). Never alias
 `innergen_lecture` and `innergen_business` to each other; if a request says only
-"소개자료" or only "이너젠 뉴", ask which type. User-facing names (2026-10-21):
-이너젠 오리지널 = `innergen_basic`; 이너젠 뉴 · 교육/강의 = `innergen_lecture`;
-이너젠 뉴 · 사업/회사 소개 = `innergen_business`. The separate 2026-10-07 13:9 education template keeps
+"소개자료" or only "이너젠 뉴", ask which type. User-facing names (renamed by
+colour/shape 2026-12-04; old and purpose names stay aliases): 이너젠 네이비 헤더 (옛 오리지널) =
+`innergen_basic`; 이너젠 블루 바 (OCI·에어로 최종보고형) = `innergen_final_report`;
+이너젠 라임 포인트 (옛 뉴 · 사업/회사 소개, 뉴비즈) = `innergen_business`; 이너젠 다크 커버
+(옛 뉴 · 교육/강의) = `innergen_lecture`; 이너캐리 = `innercarry`. Use 블루 바 only
+when the request names it or asks for a final/result report presented like the OCI·에어로
+decks; "이너젠" alone stays `innergen_basic`. The separate 2026-10-07 13:9 education template keeps
 its own explicit project values. Current user choices and confirmed
 project values win. Source-backed named fonts override the generic Pretendard
 lock as authorized in AGENTS.md: IBM Plex Sans KR for basic (since 2026-11-08),

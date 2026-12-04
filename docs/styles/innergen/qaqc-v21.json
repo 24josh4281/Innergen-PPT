@@ -479,6 +479,79 @@
         "note": "본문(y100–494)은 거버닝 아래와 출처 줄 위 여백이 같고, 좌우 37px로 같다."
       }
     },
+    "innergen_final_report": {
+      "label": "이너젠 블루 바 16:9 — OCI·한화에어로스페이스 2026 CDP 최종보고 크롬 (2026-12-04 사용자 지정, CDP-KSSB qa_final.py nb/hw_final_report와 같은 치수)",
+      "canvas": [
+        960,
+        540
+      ],
+      "title": {
+        "x": 34,
+        "baseline": 34,
+        "size": 16,
+        "fill": "#000000",
+        "tolerance": 3
+      },
+      "governing": {
+        "box": null,
+        "text_x": 66,
+        "baseline": 68,
+        "size": 14,
+        "fill": "#000000",
+        "weight_bold": false,
+        "max_lines": 1,
+        "inner_width": 862,
+        "tolerance": 3
+      },
+      "source": {
+        "baseline": 530,
+        "size": 8.5,
+        "prefix": "출처",
+        "tolerance": 3
+      },
+      "footer": {
+        "label": {
+          "x": 38,
+          "baseline": 530,
+          "size": 8.5
+        },
+        "page_number": {
+          "x": 938,
+          "baseline": 24,
+          "anchor": "end"
+        }
+      },
+      "atoms": [
+        {
+          "id": "title-bar",
+          "type": "rect",
+          "x": 21,
+          "y": 13,
+          "w": 4,
+          "h": 30
+        }
+      ],
+      "content_zone": [
+        38,
+        106,
+        884,
+        410
+      ],
+      "min_px": {
+        "content": 10.5,
+        "footer": 8.5
+      },
+      "exempt_layout_keywords": [
+        "cover",
+        "ending",
+        "toc",
+        "section-divider"
+      ],
+      "detect": {
+        "title_baseline": 34,
+        "title_size": 17
+      }
+    },
     "innergen_basic": {
       "label": "이너젠 오리지널 (13:9) — 격자(a)·단색 남색(b) 프레임",
       "canvas": [
@@ -878,7 +951,8 @@
       "innergen-classic-toc",
       "innergen-solid-toc",
       "innergen-slim-toc",
-      "innergen-proposal-toc"
+      "innergen-proposal-toc",
+      "innergen-final-toc-part"
     ],
     "divider_layouts": [
       "innergen-intro-section-divider",
