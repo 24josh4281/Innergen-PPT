@@ -12,6 +12,9 @@ PowerPoint can be checked without its SVG source:
   CB10 상자 글 작음 — multi-line box/cell text below 8 pt on a 10-inch slide
        (scaled with the slide width)
   CB11 표 단답형 칸 왼쪽 정렬 — body column of short phrases left-aligned
+  CB12 같은 묶음 글자 크기 불일치 (ERROR) — boxes of one shape (same fill,
+       width and height) carry different body sizes; `--fix` never grows one
+       box alone: a size step goes to every sibling or none (2026-12-04 user)
 
 Fill = Σ(lines × line pitch + space before) ÷ (height − top/bottom inset).
 Lines are estimated from the box width (Hangul ≈ 0.93 em, Latin ≈ 0.5 em);
@@ -147,6 +150,26 @@ def _suggest(n: int, size: float, inner: float, free_w: float, widest: float, sc
     return " · ".join(steps) + f"로 약 {min(fill, 1.0):.0%}" + tail
 
 
+def _fill(sp) -> str | None:
+    c = sp.find("p:spPr/a:solidFill/*", NS)
+    return None if c is None else (c.get("val") or "").upper()
+
+
+def _body_pt(rec: dict) -> float:
+    """Body size of a box: the size most of its lines use (rounded to 0.1 pt)."""
+    count: dict[float, int] = {}
+    for part in rec["parts"]:
+        for p in part[4]:
+            if p["lines"]:
+                s = round(p["size"], 1)
+                count[s] = count.get(s, 0) + p["lines"]
+    return max(count, key=lambda s: (count[s], -s)) if count else 0.0
+
+
+def _first_text(rec: dict) -> str:
+    return next((p["text"] for part in rec["parts"] for p in part[4] if p["text"].strip()), "")
+
+
 def check_slide(root, sw: float, sh: float, page: int) -> list[dict]:
     scale = sw / 720.0                           # 10-inch slide = 720 pt
     floor = cb.BODY_MIN_PT * scale
@@ -218,6 +241,23 @@ def check_slide(root, sw: float, sh: float, page: int) -> list[dict]:
                     "msg": f"{what} 글이 상자 높이의 {best:.0%}만 채움('{paras[0]['text'][:14]}…') — "
                            + _suggest(rec["n"], size, rec["inner"], rec["free_w"], widest, scale),
                     "_group": [m[0] for m in multi], "_scale": scale})
+    # ---- CB12: same-shape boxes (fill + width + height) must share one body size (2026-12-04 user)
+    shapes_of: dict[tuple, list[dict]] = {}
+    for rec in boxes.values():
+        g = rec["g"]
+        shapes_of.setdefault((_fill(rec["host"]), round(g[2] / 1.5), round(g[3] / 1.5)), []).append(rec)
+    for recs in shapes_of.values():
+        if len(recs) < 2 or not any(r["n"] >= 2 for r in recs):
+            continue
+        sizes = [(_body_pt(r), r) for r in recs]
+        lo, hi = min(s for s, _ in sizes), max(s for s, _ in sizes)
+        if hi - lo <= 0.25:
+            continue
+        sizes.sort(key=lambda sr: (sr[1]["g"][1], sr[1]["g"][0]))
+        detail = ", ".join(f"'{_first_text(r)[:10]}' {s:g}pt" for s, r in sizes)
+        out.append({"code": "CB12", "page": page, "fill": None,
+                    "msg": f"같은 묶음 상자 {len(recs)}개의 글자 크기가 다름({detail}) — 한 크기로 맞추고, "
+                           "남는 여백은 줄간격(최대 150%)이나 상자 높이로 채우세요(상자마다 글자 키우기 금지)"})
     # ---- tables
     for gf in root.iter("{%s}graphicFrame" % NS["p"]):
         tbl = gf.find(".//a:tbl", NS)
@@ -328,16 +368,13 @@ def _size0(group: list[dict]) -> float:
 
 
 def _column_twins(root, groups: list[list[dict]], size0: float) -> bool:
-    """True when a box outside these rows sits in the same column (same x and width) with
-    the same body size — e.g. one-line boxes above/below. Then only line spacing may change,
-    so a column never mixes text sizes (user rule: siblings keep one typography)."""
-    def fill(sp):
-        c = sp.find("p:spPr/a:solidFill/*", NS)
-        return None if c is None else c.get("val")
-
+    """True when a box outside these rows is a sibling — same fill and either the same column
+    (x + width) or the same shape (width + height, CB12) — with the same body size. Then only
+    line spacing may change, so siblings never mix text sizes (2026-12-03/04 user rule)."""
+    fill = _fill
     mine = {id(el["sp"]) for g in groups for r in g for el in r["els"]}
     mine |= {id(r["host"]) for g in groups for r in g}
-    cols = {(r["g"][0], r["g"][2], fill(r["host"])) for g in groups for r in g}
+    cols = {(r["g"][0], r["g"][2], r["g"][3], fill(r["host"])) for g in groups for r in g}
     hosts = [(c, cg) for c, cg in ((sp, _xfrm(sp)) for sp in root.iter("{%s}sp" % NS["p"])) if cg]
     for sp in root.iter("{%s}sp" % NS["p"]):
         if id(sp) in mine:
@@ -352,7 +389,8 @@ def _column_twins(root, groups: list[list[dict]], size0: float) -> bool:
                      cg[0] <= cx <= cg[0] + cg[2] and cg[1] <= cy <= cg[1] + cg[3]]
             if under:
                 host, g = min(under, key=lambda u: u[1][2] * u[1][3])
-        if not any(abs(g[0] - x) <= 1.5 and abs(g[2] - w) <= 1.5 and fill(host) == f for x, w, f in cols):
+        if not any(abs(g[2] - w) <= 1.5 and fill(host) == f and (abs(g[0] - x) <= 1.5 or abs(g[3] - h) <= 1.5)
+                   for x, w, h, f in cols):
             continue
         sizes = [p["size"] for p in (_para(p, 1e9) for p in tb.findall("a:p", NS)) if p["lines"]]
         if sizes and abs(max(sizes) - size0) <= 0.3:
@@ -476,7 +514,7 @@ def check(path: Path, pages: str | None = None) -> list[dict]:
     return out
 
 
-LEVEL = {"CB08": "ERROR", "CB09": "WARN", "CB10": "WARN", "CB11": "WARN"}
+LEVEL = {"CB08": "ERROR", "CB09": "WARN", "CB10": "WARN", "CB11": "WARN", "CB12": "ERROR"}
 
 
 def main(argv=None) -> int:
@@ -505,7 +543,7 @@ def main(argv=None) -> int:
     if args.json:
         public = [{k: v for k, v in f.items() if not k.startswith("_")} for f in found]
         args.json.write_text(json.dumps(public, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return 1 if args.strict and counts["CB08"] else 0
+    return 1 if args.strict and (counts["CB08"] or counts["CB12"]) else 0
 
 
 if __name__ == "__main__":

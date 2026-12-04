@@ -36,6 +36,13 @@ Finds recurring spacing defects in authored SVG pages, before PPTX export:
        Fix in the user's order (2026-12-03, 한화 최종보고 v3→v4): body text one
        step up (8 → 9 pt at a 10-inch slide) when the width allows, line
        spacing 1.5 lines (PPT 150% = 1.8 × size), then a smaller box.
+       A size step is never made box by box (2026-12-04 user): it goes to the
+       whole sibling group (CB12) or not at all — if one sibling would wrap
+       more, keep the size and use line spacing / box height instead.
+  CB12 같은 묶음 글자 크기 불일치 (ERROR) — boxes of one group (same fill,
+       width and height, e.g. three cards side by side or repeated tiles)
+       carry different body text sizes. Siblings
+       share one typography; never grow one box's text to fill it.
   CB09 표 행 여백 (under-filled table row) — a native-table row with
        multi-line cells whose fullest cell fills less than 50%.
   CB10 상자 글 작음 (small box text) — multi-line box text below 8 pt
@@ -782,16 +789,21 @@ def _fill_of(lines, h: float) -> tuple[float, float]:
     return n * pitch / inner, pitch
 
 
-def _suggest(lines, box: Item, scale: float, floor_px: float) -> str:
-    """User's order: bigger body text (if the width allows) → 1.5-line spacing → smaller box."""
+def _suggest(lines, box: Item, scale: float, floor_px: float, siblings=None) -> str:
+    """User's order: bigger body text → 1.5-line spacing → smaller box. The size step is
+    offered only when EVERY sibling box (same group) still fits its widest line, and then
+    for the whole group — never box by box (CB12)."""
     size = max(l[1] for l in lines)
     n = len(lines)
     inner = max(1.0, box.h - 2 * BOX_INSET_Y)
-    free_w = max(1.0, box.w - 2 * BOX_INSET_X)
-    widest = max(l[3] for l in lines)
+    group = siblings or [(box, lines)]
+
+    def fits(target: float) -> bool:
+        return all(max(l[3] for l in ls) * target / size <= max(1.0, c.w - 2 * BOX_INSET_X) for c, ls in group)
+
     new = size
     for target in (BODY_STEP_PT * scale / 0.75, floor_px):
-        if target > new and widest * target / size <= free_w:
+        if target > new and fits(target):
             new = target
             break
     pitch = min(BOX_PITCH * new, inner * FILL_GOAL / n)
@@ -800,7 +812,7 @@ def _suggest(lines, box: Item, scale: float, floor_px: float) -> str:
     pt = lambda px: f"{px * 0.75:.1f}".rstrip("0").rstrip(".")
     steps = []
     if new > size + 0.1:
-        steps.append(f"글자 {pt(size)}→{pt(new)}pt")
+        steps.append(f"같은 묶음 상자 모두 글자 {pt(size)}→{pt(new)}pt" if len(group) > 1 else f"글자 {pt(size)}→{pt(new)}pt")
     steps.append(f"줄간격 {pitch / new:.2f}배(1.5줄=1.8배)")
     tail = "" if fill >= BOX_FILL_MIN else ", 그래도 남으면 상자 높이를 줄여 본문 영역에 돌려주세요"
     return " · ".join(steps) + f"로 약 {min(fill, 1.0):.0%}" + tail
@@ -844,6 +856,59 @@ def _left_short_columns(table: ET.Element) -> list[int]:
     return out
 
 
+def _body_size(lines) -> float:
+    """The box's body size: the size most of its lines use (a bold head line does not count twice)."""
+    sizes = [round(l[1], 1) for l in lines]
+    return max(set(sizes), key=lambda s: (sizes.count(s), -s))
+
+
+def _sibling_groups(cands: list[tuple[Item, list]]) -> dict[int, int]:
+    """Union boxes of one shape: same fill, width and height (cards side by side, repeated tiles).
+    A row alone does not make siblings — matrix columns of other widths play other roles."""
+    parent = list(range(len(cands)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    near = lambda a, b: abs(a - b) <= 1.5
+    for i, (a, _) in enumerate(cands):
+        for j in range(i + 1, len(cands)):
+            b = cands[j][0]
+            if (a.fill or "").upper() != (b.fill or "").upper() or not near(a.h, b.h):
+                continue
+            if near(a.w, b.w):
+                parent[find(i)] = find(j)
+    return {id(c): find(i) for i, (c, _) in enumerate(cands)}
+
+
+def _size_mismatch(cands, group_of: dict[int, int], page: str) -> list[Finding]:
+    """CB12: one sibling group, different body sizes (2026-12-04 user: siblings share one size)."""
+    groups: dict[int, list[tuple[Item, list]]] = {}
+    for c, ls in cands:
+        groups.setdefault(group_of[id(c)], []).append((c, ls))
+    out = []
+    for ms in groups.values():
+        if len(ms) < 2 or not any(len(ls) >= 2 for _, ls in ms):
+            continue
+        sizes = {id(c): _body_size(ls) for c, ls in ms}
+        lo, hi = min(sizes.values()), max(sizes.values())
+        if hi - lo <= 0.3:
+            continue
+        x0 = min(c.x0 for c, _ in ms)
+        y0 = min(c.y0 for c, _ in ms)
+        box = (round(x0, 1), round(y0, 1), round(max(c.x1 for c, _ in ms) - x0, 1),
+               round(max(c.y1 for c, _ in ms) - y0, 1))
+        pt = lambda px: f"{px * 0.75:.1f}".rstrip("0").rstrip(".")
+        detail = ", ".join(f"'{ls[0][2][:10]}' {pt(sizes[id(c)])}pt" for c, ls in sorted(ms, key=lambda m: (m[0].y0, m[0].x0)))
+        out.append(Finding("CB12", page, box, 0.0, 0.0,
+                           note=f"같은 묶음 상자 {len(ms)}개의 글자 크기가 다름({detail}) — 한 크기로 맞추고, "
+                                "남는 여백은 줄간격(최대 150%)이나 상자 높이로 채우세요(상자마다 글자 키우기 금지)"))
+    return out
+
+
 def analyse_text_fill(items: list[Item], cw: float, ch: float, page: str) -> list[Finding]:
     """CB08 box text under-fills its box · CB09 multi-line table row under-filled ·
     CB10 multi-line box text below the body floor · CB11 short table cells left-aligned.
@@ -880,7 +945,9 @@ def analyse_text_fill(items: list[Item], cw: float, ch: float, page: str) -> lis
             continue                         # a panel around smaller text boxes, not a text box
         key = (id(c.table) if c.table is not None else 0, round(c.y0 / 1.5), round(c.h / 1.5))
         rows.setdefault(key, []).append((c, _box_lines(texts)))
-    out: list[Finding] = []
+    cands = [m for (tid, _, _), ms in rows.items() if not tid for m in ms]
+    group_of = _sibling_groups(cands)
+    out: list[Finding] = _size_mismatch(cands, group_of, page)
     small = 0
     for (tid, _, _), members in rows.items():
         multi = [(c, ls) for c, ls in members if len(ls) >= 2]
@@ -900,7 +967,8 @@ def analyse_text_fill(items: list[Item], cw: float, ch: float, page: str) -> lis
         sample = ls[0][2][:14]
         out.append(Finding("CB09" if tid else "CB08", page, box, 0.0, 0.0,
                            note=f"{what} 글이 상자 높이의 {best:.0%}만 채움('{sample}…') — "
-                                + _suggest(ls, c, scale, floor_px)))
+                                + _suggest(ls, c, scale, floor_px,
+                                           None if tid else [m for m in cands if group_of[id(m[0])] == group_of[id(c)]])))
     if small:
         out.append(Finding("CB10", page, (0, 0, round(cw, 1), round(ch, 1)), 0.0, 0.0,
                            note=f"여러 줄 상자 글 {small}곳이 {BODY_MIN_PT * scale:g}pt 미만 — 본문은 "
@@ -1194,7 +1262,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"[content_balance] {len(files)} pages · CB01 {sum(f.code == 'CB01' for f in all_f)} · "
           f"CB02 {sum(f.code == 'CB02' for f in all_f)} · CB03 {sum(f.code == 'CB03' for f in all_f)} · "
           f"CB04 {sum(f.code == 'CB04' for f in all_f)} · "
-          + "".join(f"{c} {sum(f.code == c for f in all_f)} · " for c in ("CB08", "CB09", "CB10", "CB11")) +
+          + "".join(f"{c} {sum(f.code == c for f in all_f)} · " for c in ("CB08", "CB09", "CB10", "CB11", "CB12")) +
           f"fixed {len(all_f) - open_n} · open {open_n} · exempt {len(exempt)}")
     if args.json:
         args.json.write_text(json.dumps([{k: v for k, v in f.__dict__.items() if k != "items"} for f in all_f],
