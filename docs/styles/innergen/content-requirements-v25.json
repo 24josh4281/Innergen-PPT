@@ -1667,6 +1667,96 @@
      "basis": "v20 §2.12·§8"
     }
    ]
+  },
+  "explainer": {
+   "label_ko": "설명자료(읽고 이해하는 해설)",
+   "basis": "2026-12-04 사용자 지정: 교육자료는 사용자가 직접 보고 이해하는 설명자료 — 학습 목표·점검 질문·자가진단·다음 단계 없이 담백하게 설명",
+   "pages": [
+    8,
+    45
+   ],
+   "sections": [
+    {
+     "id": "cover",
+     "label": "표지",
+     "required": true,
+     "layouts": [
+      "cover"
+     ]
+    },
+    {
+     "id": "toc",
+     "label": "목차",
+     "required": false,
+     "layouts": [
+      "toc"
+     ]
+    },
+    {
+     "id": "concept",
+     "label": "개념·정의",
+     "required": true,
+     "layouts": [
+      "content-table",
+      "compare"
+     ],
+     "keywords": "정의|개념|무엇|기준"
+    },
+    {
+     "id": "difference",
+     "label": "차이·비교",
+     "required": true,
+     "layouts": [
+      "compare",
+      "content-table"
+     ],
+     "keywords": "차이|비교|달라|다른"
+    },
+    {
+     "id": "application",
+     "label": "적용 결과",
+     "required": true,
+     "layouts": [
+      "content-table",
+      "case-table"
+     ],
+     "keywords": "적용|결과|포함|배출량"
+    },
+    {
+     "id": "cases",
+     "label": "사례",
+     "required": true,
+     "layouts": [
+      "case-table",
+      "case-lesson"
+     ],
+     "keywords": "사례|기업|공시"
+    },
+    {
+     "id": "summary",
+     "label": "정리",
+     "required": false,
+     "layouts": [
+      "key-summary",
+      "key-takeaways"
+     ],
+     "keywords": "정리|요약|핵심"
+    },
+    {
+     "id": "ending",
+     "label": "맺음",
+     "required": false,
+     "layouts": [
+      "ending"
+     ]
+    }
+   ],
+   "order": [
+    "concept",
+    "application",
+    "cases"
+   ],
+   "items": []
   }
  },
  "business_types": {
