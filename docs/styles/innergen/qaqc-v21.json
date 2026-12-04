@@ -408,10 +408,11 @@
         "box": null,
         "text_x": 48,
         "baseline": 76.5,
+        "baseline_two_lines": 71,
         "size": 14.67,
         "fill": "#1A1A1A",
         "weight_bold": false,
-        "max_lines": 1,
+        "max_lines": 2,
         "inner_width": 880,
         "tolerance": 3,
         "margin_balance": {
