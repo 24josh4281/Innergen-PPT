@@ -3,8 +3,8 @@ template_id: innergen_lecture
 deck_id: innergen_lecture
 kind: deck
 category: brand
-summary: 이너젠 뉴 · 교육/강의 (13:9) 컴팩트 템플릿 — 거버닝 1줄·본문 12pt 내외(v22 컴팩트), 기본 레이아웃 + 구조화 장표 s01–s58(v24 컨설팅 도식 16종 포함) + 목차·장 구분·교육 장표
-keywords: [이너젠, 이너젠 뉴 교육, 뉴 교육, 교육, 강의, 기후, ESG, '13:9', 컴팩트, 구조화]
+summary: 이너젠 다크 커버 (13:9, 옛 이름 뉴 · 교육/강의) 컴팩트 템플릿 — 거버닝 1줄·본문 12pt 내외(v22 컴팩트), 기본 레이아웃 + 구조화 장표 s01–s58(v24 컨설팅 도식 16종 포함) + 목차·장 구분·교육 장표
+keywords: [이너젠, 이너젠 다크 커버, 교육형, 이너젠 뉴 교육, 뉴 교육, 교육, 강의, 기후, ESG, '13:9', 컴팩트, 구조화]
 primary_color: "#0B1739"
 canvas_format: ppt139
 canvas_width: 1040
@@ -92,7 +92,7 @@ placeholders:
   s58_operating_model: ["{{PAGE_TITLE}}", "{{KEY_MESSAGE}}", "{{VISION}}", "{{LAYER_1}}", "{{DESIGN_1}}", "{{GAP_1}}", "{{LAYER_2}}"]
 ---
 
-# 이너젠 뉴 · 교육/강의 (13:9) 컴팩트 템플릿 — 디자인 명세
+# 이너젠 다크 커버 (13:9, 옛 이름 뉴 · 교육/강의) 컴팩트 템플릿 — 디자인 명세
 
 ## I. Template Overview
 

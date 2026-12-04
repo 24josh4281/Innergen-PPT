@@ -43,7 +43,7 @@ PLUGIN_ARCHIVE = "innergen-deck-chatgpt-plugin.zip"
 PLUGIN_MANIFEST = {
     "name": SKILL_NAME,
     "version": "1.0.0",
-    "description": "이너젠·이너캐리 스타일 편집 가능 PPTX 장표 (이너젠 오리지널·뉴·이너캐리)",
+    "description": "이너젠·이너캐리 스타일 편집 가능 PPTX 장표 (이너젠 네이비 헤더·블루 바·라임 포인트·다크 커버·이너캐리)",
     "skills": "./skills/",
 }
 INSTRUCTIONS = "chatgpt-project-instructions.txt"

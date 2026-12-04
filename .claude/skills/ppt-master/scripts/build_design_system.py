@@ -49,8 +49,8 @@ FALLBACK_FONT = "Malgun Gothic"  # default when the family font is not installed
 BUNDLE_NAME = "innergen-design-system"
 DEFAULT_OUT = REPO_ROOT / "OUTPUTS" / "claude-design"
 
-FAMILIES = ("innergen_basic", "innergen_lecture", "innergen_business", "innercarry")
-# innergen_basic (이너젠 오리지널) keeps its original template folder name.
+FAMILIES = ("innergen_basic", "innergen_final_report", "innergen_lecture", "innergen_business", "innercarry")
+# innergen_basic (이너젠 네이비 헤더, 옛 이름 오리지널) keeps its original template folder name.
 DECK_DIRS = {"innergen_basic": "innergen"}
 FONT_FILES = {
     "IBMPlexSansKR": ("IBMPlexSansKR-Regular.ttf", "IBMPlexSansKR-Medium.ttf",
@@ -239,8 +239,9 @@ def write_readme(bundle: Path, tokens: dict, standard: dict, version: dict, font
 `build_design_system.py`를 다시 실행하세요.
 
 - 버전: 표준 v{standard.get('version')} rev.{standard.get('revision')} · 커밋 `{version['commit']}` · 내용 해시 `{version['hash']}`
-- 이너젠 뉴 두 유형과 이너캐리는 같은 파일명·같은 슬롯 토큰을 쓰고 캔버스·글꼴·색만 다릅니다.
-  이너젠 오리지널(`innergen_basic`, 기본값)은 격자·단색 남색·슬림라인·제안서(v35) 네 프레임의 자체 파일명(`01a_cover_classic` …)을 씁니다.
+- 이너젠 라임 포인트·다크 커버와 이너캐리는 같은 파일명·같은 슬롯 토큰을 쓰고 캔버스·글꼴·색만 다릅니다.
+  이너젠 블루 바(`innergen_final_report`)은 표지·PART 목차/간지·본문·본문 표·맺음 다섯 장만 씁니다.
+  이너젠 네이비 헤더(`innergen_basic`, 기본값, 옛 이름 오리지널)은 격자·단색 남색·슬림라인·제안서(v35) 네 프레임의 자체 파일명(`01a_cover_classic` …)을 씁니다.
 
 ## 계열
 
@@ -261,17 +262,17 @@ def write_readme(bundle: Path, tokens: dict, standard: dict, version: dict, font
 
 ## 색 토큰
 
-| 역할 | 오리지널(basic) | 뉴 · 교육/강의(lecture) | 뉴 · 사업/회사 소개(business) | 이너캐리(innercarry) |
-|---|---|---|---|---|
+| 역할 | 네이비 헤더(basic) | 블루 바(final_report) | 다크 커버(lecture) | 라임 포인트(business) | 이너캐리(innercarry) |
+|---|---|---|---|---|---|
 {color_rows}
 
 ## 글자 크기 (컴팩트, px)
 
-| 역할 | 오리지널 | 뉴 · 교육/강의 | 뉴 · 사업/회사 소개 | 이너캐리 |
-|---|---|---|---|---|
+| 역할 | 네이비 헤더 | 블루 바 | 다크 커버 | 라임 포인트 | 이너캐리 |
+|---|---|---|---|---|---|
 {type_rows}
 
-## 레이아웃 카탈로그 (이너젠 뉴 사업소개 기준, 뉴·이너캐리 공통 파일명)
+## 레이아웃 카탈로그 (이너젠 라임 포인트 기준, 라임 포인트·다크 커버·이너캐리 공통 파일명)
 
 {catalog}
 

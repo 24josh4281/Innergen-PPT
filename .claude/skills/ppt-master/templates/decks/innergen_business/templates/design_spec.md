@@ -3,8 +3,8 @@ template_id: innergen_business
 deck_id: innergen_business
 kind: deck
 category: brand
-summary: 이너젠 뉴 · 사업/회사 소개 (16:9, 720×405pt) 컴팩트 템플릿 — 거버닝 1줄·본문 12pt 내외(v22 컴팩트), 기본 레이아웃 + 구조화 장표 s01–s58(v24 컨설팅 도식 16종 포함) + 목차·장 구분·교육 장표
-keywords: [이너젠, 이너젠 뉴 사업소개, 뉴 사업소개, 회사소개, 사업소개, 제안, '16:9', 컴팩트, 구조화, IBM Plex]
+summary: 이너젠 라임 포인트 (16:9, 720×405pt, 옛 이름 뉴 · 사업/회사 소개) 컴팩트 템플릿 — 거버닝 1줄·본문 12pt 내외(v22 컴팩트), 기본 레이아웃 + 구조화 장표 s01–s58(v24 컨설팅 도식 16종 포함) + 목차·장 구분·교육 장표
+keywords: [이너젠, 이너젠 라임 포인트, 사업소개형, 이너젠 뉴 사업소개, 뉴 사업소개, 회사소개, 사업소개, 제안, '16:9', 컴팩트, 구조화, IBM Plex]
 primary_color: "#518FFF"
 canvas_format: ppt169s
 canvas_width: 960
@@ -91,7 +91,7 @@ placeholders:
   s58_operating_model: ["{{PAGE_TITLE}}", "{{KEY_MESSAGE}}", "{{VISION}}", "{{LAYER_1}}", "{{DESIGN_1}}", "{{GAP_1}}", "{{LAYER_2}}"]
 ---
 
-# 이너젠 뉴 · 사업/회사 소개 (16:9, 720×405pt) 컴팩트 템플릿 — 디자인 명세
+# 이너젠 라임 포인트 (16:9, 720×405pt, 옛 이름 뉴 · 사업/회사 소개) 컴팩트 템플릿 — 디자인 명세
 
 ## I. Template Overview
 

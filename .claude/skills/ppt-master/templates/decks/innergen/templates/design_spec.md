@@ -3,8 +3,8 @@ template_id: innergen
 deck_id: innergen
 kind: deck
 category: brand
-summary: 이너젠 오리지널 (ESG·기후 컨설팅 보고서 13:9) 템플릿 — 격자형·단색 남색형·슬림라인형·제안서형(v35)
-keywords: [이너젠, 이너젠 오리지널, 오리지널, ESG, 기후, 보고서, '13:9']
+summary: 이너젠 네이비 헤더 (ESG·기후 컨설팅 보고서·제안서 13:9, 옛 이름 오리지널) 템플릿 — 격자형·단색 남색형·슬림라인형·제안서형(v35)
+keywords: [이너젠, 이너젠 네이비 헤더, 컨설팅형, 이너젠 오리지널, 오리지널, ESG, 기후, 보고서, '13:9']
 primary_color: "#0F243F"
 canvas_format: ppt139
 canvas_width: 1040
