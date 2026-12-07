@@ -85,7 +85,7 @@ class StoryPage:
         return " ".join([self.title, self.governing, self.body_text])
 
 
-def _group_text(page: "qaqc.Page", keys: tuple[str, ...], skip: tuple[str, ...] = ("rule", "line", "bar")) -> str:
+def _group_text(page: "qaqc.Page", keys: tuple[str, ...], skip: tuple[str, ...] = ("rule", "line", "bar", "bullet")) -> str:
     # A slot id sits on the <text> itself or on its parent <g>; the text id wins.
     for field in ("id", "group"):
         for t in page.texts:
