@@ -2151,6 +2151,144 @@ def _line_break_run(next_run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Soft-break rebalancing (2026-12-07 user rule: no single word left on its own
+# line while the box has room). Authored SVG lines become explicit <a:br/>, so
+# PowerPoint cannot re-flow them; the converter fixes the break points instead.
+# ---------------------------------------------------------------------------
+WRAP_FRAME_ATTR = 'data-pptx-wrap-frame'   # free text width (px) set by text-in-shape conversion
+_WRAP_MARGIN = 0.95                         # a joined line must fit 95% of the frame (estimates run wide)
+_ORPHAN_RATIO = 0.35                        # a last line under 35% of the frame is a dangling word
+_SEPARATORS = frozenset(('·', 'ㆍ', '→', '←', '+', '/', '|', '-', '–', '—', '=', '×'))
+
+
+def _greedy_breaks(widths: list[float], spaces: list[float], limit: float) -> list[int]:
+    """Indices of the tokens that start a new line when wrapping greedily at ``limit``."""
+    starts, cur = [], 0.0
+    for i, w in enumerate(widths):
+        if i and cur + spaces[i] + w > limit:
+            starts.append(i)
+            cur = w
+        else:
+            cur = w if not i else cur + spaces[i] + w
+    return starts
+
+
+def _rebalance_lines(
+    runs: list[dict[str, Any]],
+    frame: float | None,
+    authored_width: float,
+) -> list[dict[str, Any]] | None:
+    """Re-break one soft-wrapped paragraph; None when its authored breaks stay.
+
+    With a known ``frame`` (text inside a shape) lines that would fit are joined
+    (premature wrap); in every case a dangling last word is evened out by
+    breaking the same number of lines at the smallest width that holds them.
+    """
+    lines: list[list[dict[str, Any]]] = [[]]
+    for run in runs:
+        if run.get('line_break'):
+            lines.append([])
+        else:
+            lines[-1].append(run)
+    lines = [ln for ln in lines if ln]
+    if len(lines) < 2:
+        return None
+    styles = {(r.get('font_size'), r.get('font_weight'), r.get('font_family')) for ln in lines for r in ln}
+    if len(styles) > 1:
+        return None                     # a bold head line or mixed sizes: keep the author's lines
+    # One char stream; a space joins the lines (CB07 rejoin does the same).
+    chars: list[tuple[str, int]] = []
+    flat: list[dict[str, Any]] = []
+    for li, ln in enumerate(lines):
+        if li and chars and chars[-1][0] != ' ':
+            chars.append((' ', len(flat) - 1))
+        for run in ln:
+            flat.append(run)
+            chars.extend((ch, len(flat) - 1) for ch in str(run.get('text', '')))
+    tokens: list[list[tuple[str, int]]] = [[]]
+    for ch, ri in chars:
+        if ch == ' ':
+            if tokens[-1]:
+                tokens.append([])
+        else:
+            tokens[-1].append((ch, ri))
+    tokens = [t for t in tokens if t]
+    glued: list[list[tuple[str, int]]] = []
+    for t in tokens:
+        if glued and ''.join(c for c, _ in t) in _SEPARATORS:
+            glued[-1] = glued[-1] + [(' ', glued[-1][-1][1])] + t   # never start a line with "·"
+        else:
+            glued.append(t)
+    tokens = glued
+    if len(tokens) < 2:
+        return None
+
+    def seg_width(seg: list[tuple[str, int]]) -> float:
+        total, i = 0.0, 0
+        while i < len(seg):
+            j = i
+            while j < len(seg) and seg[j][1] == seg[i][1]:
+                j += 1
+            total += _estimate_run_text_width({**flat[seg[i][1]], 'text': ''.join(c for c, _ in seg[i:j])})
+            i = j
+        return total
+
+    widths = [seg_width(t) for t in tokens]
+    spaces = [0.0] + [_estimate_run_text_width({**flat[t[0][1]], 'text': ' '}) for t in tokens[1:]]
+    limit = (frame if frame else authored_width) * (_WRAP_MARGIN if frame else 1.0)
+    if limit <= 0 or max(widths) > limit:
+        return None
+    n_now = len(lines)
+    n_min = len(_greedy_breaks(widths, spaces, limit)) + 1
+    if n_min > n_now:
+        return None                     # the estimate says the authored lines are already tight
+    last_line = ''.join(str(r.get('text', '')) for r in lines[-1]).strip()
+    last_w = _estimate_run_text_width({**lines[-1][0], 'text': last_line})
+    orphan = last_w < _ORPHAN_RATIO * (frame or authored_width)
+    if n_min == n_now and not orphan:
+        return None
+    lo, hi = max(widths), limit
+    for _ in range(24):                 # smallest width that still needs only n_min lines
+        mid = (lo + hi) / 2
+        if len(_greedy_breaks(widths, spaces, mid)) + 1 <= n_min:
+            hi = mid
+        else:
+            lo = mid
+    starts = set(_greedy_breaks(widths, spaces, hi))
+    out: list[dict[str, Any]] = []
+    for ti, tok in enumerate(tokens):
+        if ti in starts:
+            out.append(_line_break_run(flat[tok[0][1]]))
+        elif ti:
+            out.append({**flat[tok[0][1]], 'text': ' '})
+        i = 0
+        while i < len(tok):
+            j = i
+            while j < len(tok) and tok[j][1] == tok[i][1]:
+                j += 1
+            out.append({**flat[tok[i][1]], 'text': ''.join(c for c, _ in tok[i:j])})
+            i = j
+    # Merge neighbouring runs of one source run (the space pieces) back together.
+    merged: list[dict[str, Any]] = []
+    for run in out:
+        if (merged and not run.get('line_break') and not merged[-1].get('line_break')
+                and {k: v for k, v in run.items() if k != 'text'} == {k: v for k, v in merged[-1].items() if k != 'text'}):
+            merged[-1] = {**merged[-1], 'text': merged[-1]['text'] + run['text']}
+        else:
+            merged.append(run)
+    old = [''.join(str(r.get('text', '')) for r in ln) for ln in lines]
+    new_lines, cur = [], ''
+    for run in merged:
+        if run.get('line_break'):
+            new_lines.append(cur)
+            cur = ''
+        else:
+            cur += run['text']
+    new_lines.append(cur)
+    return None if [s.strip() for s in new_lines] == [s.strip() for s in old] else merged
+
+
 def _build_run_xml(
     run: dict[str, Any],
     default_fonts: dict[str, str],
@@ -2318,6 +2456,24 @@ def convert_text(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | None:
                 stripped_paragraphs.append(stripped_runs)
                 paragraph_bullets.append(bullet)
             paragraph_runs = stripped_paragraphs
+            if not elem.get('data-balance-exempt'):
+                frame_attr = elem.get(WRAP_FRAME_ATTR)
+                authored = max(visual_line_widths) if visual_line_widths else 0.0
+                rebalanced = 0
+                for pi, line_runs in enumerate(paragraph_runs):
+                    bullet = paragraph_bullets[pi]
+                    indent = _bullet_margin_px(bullet, float(line_runs[0].get('font_size', font_size))) if bullet and line_runs else 0.0
+                    frame = (_f(frame_attr) - indent) if frame_attr else None
+                    new_runs = _rebalance_lines(line_runs, frame, authored - indent)
+                    if new_runs is not None:
+                        old_n = 1 + sum(1 for r in line_runs if r.get('line_break'))
+                        new_n = 1 + sum(1 for r in new_runs if r.get('line_break'))
+                        paragraph_runs[pi] = new_runs
+                        rebalanced += old_n - new_n
+                if rebalanced > 0:
+                    # Fewer visual lines: the box height follows (width stays as authored).
+                    keep = max(1, len(visual_line_widths) - rebalanced)
+                    visual_line_widths = [authored] + visual_line_widths[1:keep]
 
     if paragraph_runs is not None:
         runs = [r for line in paragraph_runs for r in line]

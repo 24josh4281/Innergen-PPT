@@ -43,6 +43,7 @@ from .elements import (
     convert_line, convert_path,
     convert_polygon, convert_polyline,
     convert_text, convert_image, convert_nested_svg,
+    WRAP_FRAME_ATTR,
 )
 from ..animation_config import is_chrome_id
 from ..native_objects import (
@@ -326,13 +327,6 @@ def _convert_text_shape(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | 
     box = _text_shape_box(shape)
     if box is None or box[2] <= 0 or box[3] <= 0:
         return None
-    shape_result = convert_element(shape, ctx)
-    text_result = convert_element(text, ctx)
-    if shape_result is None or text_result is None:
-        return None
-    body = re.search(r'<p:txBody>.*</p:txBody>', text_result.xml, re.S)
-    if body is None or not shape_result.xml.lstrip().startswith('<p:sp>'):
-        return None
     x, _, w, _ = box
     anchor = (text.get('text-anchor') or 'start').strip()
     tx = float(text.get('x') or x)
@@ -345,6 +339,21 @@ def _convert_text_shape(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | 
     else:
         left, right = max(0.0, tx - x), 2.0
     left, right = min(left, w * 0.6), min(right, w * 0.6)
+    if _local_tag(shape) not in {'circle', 'ellipse'}:
+        # The shape's free width lets the text converter join premature wraps and
+        # even out a dangling last word (2026-12-07 user rule). For a centred label
+        # keep the authored side margins: the free width mirrors the left inset.
+        free = w - left - right
+        if anchor == 'middle':
+            free = min(free, 2 * min(tx - x, x + w - tx))
+        text.set(WRAP_FRAME_ATTR, f'{max(0.0, free):.2f}')
+    shape_result = convert_element(shape, ctx)
+    text_result = convert_element(text, ctx)
+    if shape_result is None or text_result is None:
+        return None
+    body = re.search(r'<p:txBody>.*</p:txBody>', text_result.xml, re.S)
+    if body is None or not shape_result.xml.lstrip().startswith('<p:sp>'):
+        return None
     v_anchor = elem.get(TEXT_SHAPE_ATTR, '').strip().lower()
     t_ins = 0
     if v_anchor == 'pos':

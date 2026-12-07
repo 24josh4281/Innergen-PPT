@@ -416,6 +416,88 @@ def _shape_tables(page: Page, cfg: dict) -> list[str]:
         return hit
 
     visit(page.root)
+    if cfg.get("rect_grid", True):
+        found.extend(_rect_grid_tables(page, cfg))
+    return found
+
+
+def _rect_grid_tables(page: Page, cfg: dict) -> list[str]:
+    """Tables drawn as tiled cell rectangles anywhere on the page (any grouping, 2+ columns).
+
+    2026-12-07 user: tables kept coming out as loose shapes because O04 only looked for ruled
+    text grids inside one group. Cells of a drawn table touch each other (gap ≤ cell_gap px);
+    card grids leave a visible gutter, so they are not reported."""
+    gap = float(cfg.get("cell_gap", 3.0))
+    min_rows, min_cols = cfg.get("min_rows", 3), max(2, cfg.get("rect_min_cols", 2))
+    native: set[int] = set()
+    for el in page.root.iter():
+        # Native objects export as such; data-o04-exempt="<reason>" marks a matrix diagram
+        # (nine-box, 2×2 positioning) whose touching cells are not a data table.
+        if (el.get("data-pptx-native") or "").strip() or el.get("data-o04-exempt"):
+            native.update(id(d) for d in el.iter())
+    vb = (page.root.get("viewBox") or "").replace(",", " ").split()
+    W = (_num(vb[2], 0.0) if len(vb) == 4 else 0.0) or _num(page.root.get("width"), 0.0) or 1280.0
+    cells, texts = [], []
+    for el in page.root.iter():
+        if id(el) in native or el.get("transform"):
+            continue
+        tag = _local(el.tag)
+        if tag == "rect":
+            x, y, w, h = (_num(el.get(k), 0.0) for k in ("x", "y", "width", "height"))
+            fill = (el.get("fill") or "").lower()
+            if w >= 20 and 12 <= h and w < 0.98 * W and (fill not in ("", "none", "transparent") or el.get("stroke")):
+                cells.append((x, y, x + w, y + h))
+        elif tag == "text":
+            x = el.get("x")
+            if x is None:
+                sub = next((c for c in el if c.get("x") is not None), None)
+                x = sub.get("x") if sub is not None else None
+            y = el.get("y")
+            if y is None:
+                sub = next((c for c in el if c.get("y") is not None), None)
+                y = sub.get("y") if sub is not None else None
+            texts.append((_num(x, -1.0), _num(y, -1.0)))
+    # Rows: cells sharing top and height whose sides touch left to right.
+    rows: dict[tuple[int, int], list[tuple[float, float, float, float]]] = {}
+    for c in cells:
+        rows.setdefault((round(c[1] / 2), round((c[3] - c[1]) / 2)), []).append(c)
+    chains = []
+    for row in rows.values():
+        row = sorted(set(row))
+        run = [row[0]]
+        for c in row[1:]:
+            if abs(c[0] - run[-1][2]) <= gap:
+                run.append(c)
+            elif c[0] >= run[-1][2]:
+                if len(run) >= min_cols:
+                    chains.append(run)
+                run = [c]
+        if len(run) >= min_cols:
+            chains.append(run)
+    # Tables: chains with the same column edges stacked top to bottom with touching rows.
+    chains.sort(key=lambda ch: ch[0][1])
+    used, found = set(), []
+    for i, ch in enumerate(chains):
+        if i in used:
+            continue
+        edges = [round(c[0]) for c in ch] + [round(ch[-1][2])]
+        stack, bottom = [ch], ch[0][3]
+        for j in range(i + 1, len(chains)):
+            o = chains[j]
+            o_edges = [round(c[0]) for c in o] + [round(o[-1][2])]
+            if j in used or len(o_edges) != len(edges) or any(abs(a - b) > gap for a, b in zip(edges, o_edges)):
+                continue
+            if abs(o[0][1] - bottom) <= gap:
+                stack.append(o)
+                used.add(j)
+                bottom = o[0][3]
+        if len(stack) < min_rows:
+            continue
+        filled = sum(1 for r in stack for c in r
+                     if any(c[0] <= tx <= c[2] and c[1] <= ty <= c[3] for tx, ty in texts))
+        n_cells = sum(len(r) for r in stack)
+        if filled >= 0.6 * n_cells:
+            found.append(f"도형 칸 표 {len(stack)}행×{len(ch)}열 @({ch[0][0]:g},{ch[0][1]:g})")
     return found
 
 
@@ -712,13 +794,13 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                         "목차가 표가 아닙니다 — 행 간격으로 놓은 글상자는 아래가 비고 세로 가운데 정렬이 안 됩니다. "
                         "목차 템플릿(표) 또는 data-pptx-native=\"table\"(셀 valign ctr, 행이 바닥선까지)로 바꾸세요")
     # Body tables: a header band and ruled rows drawn as rect+text export as loose shapes, not a PowerPoint table
-    st = rules.get("native_objects", {}).get("shape_table", {"enabled": True, "level": "WARN"})
+    st = rules.get("native_objects", {}).get("shape_table", {"enabled": True, "level": "ERROR"})
     if st.get("enabled", True):
         for p in pages:
             if p in toc_pages:
                 continue
             for gid in _shape_tables(p, st):
-                rep.add(st.get("level", "WARN"), "O04", p.index,
+                rep.add(st.get("level", "ERROR"), "O04", p.index,
                         f"표 그룹 '{gid}'에 data-pptx-native=\"table\"이 없어 PPTX에서 표가 아닌 도형·글상자로 나옵니다 — "
                         "표 페이로드(<metadata data-pptx-native=\"table\">)로 감싸고 --native-objects로 내보내세요")
     if toc_pages:
@@ -784,8 +866,10 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
     if lb.get("enabled", True):
         # CB08–CB11 (2026-12-03): 개체 안 여백 — 사용자가 한화 최종보고 v3→v4에서 직접
         # 글자·줄간격·정렬을 고친 기준. CB08(상자 글 채움 60% 미만)만 ERROR.
-        levels = {"CB01": "WARN", "CB02": "ERROR", "CB03": "ERROR", "CB05": "WARN", "CB06": "WARN", "CB07": "WARN",
-                  "CB08": "ERROR", "CB09": "WARN", "CB10": "WARN", "CB11": "WARN",
+        # 2026-12-07 사용자 반복 지적: CB07(폭이 남는 줄바꿈)·CB09(표 행 여백)·CB11(표 정렬 섞임)도
+        # 경고로 지나가 다시 나왔다 → ERROR.
+        levels = {"CB01": "WARN", "CB02": "ERROR", "CB03": "ERROR", "CB05": "WARN", "CB06": "WARN", "CB07": "ERROR",
+                  "CB08": "ERROR", "CB09": "ERROR", "CB10": "WARN", "CB11": "ERROR",
                   "CB12": "ERROR",  # 2026-12-04 사용자: 같은 개체는 같은 글자 크기
                   **lb.get("levels", {})}
         try:
