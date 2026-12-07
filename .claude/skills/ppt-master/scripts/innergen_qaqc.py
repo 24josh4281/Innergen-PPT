@@ -421,6 +421,89 @@ def _shape_tables(page: Page, cfg: dict) -> list[str]:
     return found
 
 
+def _native_parts(page: Page) -> tuple[set[int], list[dict], set[str]]:
+    """Elements inside native-object groups, native table payloads, native kinds on the page."""
+    ids: set[int] = set()
+    tables: list[dict] = []
+    kinds: set[str] = set()
+    for el in page.root.iter():
+        kind = (el.get("data-pptx-native") or "").strip()
+        if not kind:
+            continue
+        kinds.add(kind)
+        ids.update(id(d) for d in el.iter())
+        if kind == "table":
+            md = next((c for c in el if _local(c.tag) == "metadata"), None)
+            try:
+                tables.append(json.loads(md.text or "{}") if md is not None else {})
+            except ValueError:
+                tables.append({})
+    return ids, tables, kinds
+
+
+def _cell_chars(cell) -> int:
+    """Visible characters of a native-table cell (text, paragraphs or runs)."""
+    if isinstance(cell, str):
+        return len(cell.replace(" ", ""))
+    if isinstance(cell, list):
+        return sum(_cell_chars(c) for c in cell)
+    if isinstance(cell, dict):
+        for key in ("text", "paragraphs", "runs"):
+            if key in cell:
+                return _cell_chars(cell[key])
+    return 0
+
+
+def _body_zone(page: Page, fam: dict) -> tuple[float, float]:
+    gv, src = fam["governing"], fam["source"]
+    top = (page.governing["y"] + 6) if page.governing else gv["baseline"] + 6
+    if gv.get("box"):
+        top = max(top, gv["box"][1] + gv["box"][3])
+    return top, src["baseline"] - src["size"] - 2
+
+
+def _body_text_size(page: Page, fam: dict, native: tuple) -> float:
+    """Main body text size (px): the size carrying the most characters in the body zone,
+    native table cells included (2026-11-27 user: body grew while the governing stayed small)."""
+    ids, tables, _ = native
+    top, bottom = _body_zone(page, fam)
+    chrome = {id(x["el"]) for x in (page.title, page.governing, page.source, page.footer_label, page.page_number) if x}
+    sizes: Counter = Counter()
+    for t in page.texts:
+        if id(t["el"]) in chrome or id(t["el"]) in ids or t["size"] <= 0 or not t["text"].strip():
+            continue
+        if top < t["y"] < bottom:
+            sizes[round(t["size"], 1)] += len(t["text"].replace(" ", ""))
+    for tb in tables:
+        style = tb.get("style") or {}
+        fs = _num(style.get("font_size"), 0.0)
+        if fs > 0:
+            chars = sum(_cell_chars(c) for r in (tb.get("rows") or []) for c in (r if isinstance(r, list) else []))
+            sizes[round(fs, 1)] += chars or 200
+    return sizes.most_common(1)[0][0] if sizes else 0.0
+
+
+def _plain_page(page: Page, fam: dict, native: tuple) -> bool:
+    """A body made of text lines or one bare table only — no boxes, shapes, chart or picture.
+
+    2026-10-21~12-04 user (7 times): "도식화가 안 됐고 그냥 나열만", "표 하나 단순하게 넣지 말고"."""
+    ids, _, kinds = native
+    if kinds - {"table"} or page.images:
+        return False
+    top, bottom = _body_zone(page, fam)
+    boxes = 0
+    for el in page.root.iter():
+        if id(el) in ids or el.get("transform") or _local(el.tag) != "rect":
+            continue
+        x, y, w, h = (_num(el.get(k), 0.0) for k in ("x", "y", "width", "height"))
+        fill = (el.get("fill") or "").lower()
+        if w >= 40 and h >= 24 and y >= top - 2 and y + h <= bottom + 2 and \
+                (fill not in ("", "none", "transparent") or el.get("stroke")):
+            boxes += 1
+    shapes = sum(1 for b in page.shape_boxes if top - 2 <= b[1] and b[3] <= bottom + 2)
+    return boxes + shapes < 3
+
+
 def _rect_grid_tables(page: Page, cfg: dict) -> list[str]:
     """Tables drawn as tiled cell rectangles anywhere on the page (any grouping, 2+ columns).
 
@@ -715,6 +798,30 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                 rep.add("WARN", "G06", p.index, f"행동 없는 구호 '{ph}' — 확인 대상·기준·행동을 붙이세요")
         if gr["question_mark_warn"] and "?" in text:
             rep.add("WARN", "G06", p.index, "거버닝이 질문형입니다 — 질문은 자가진단 장표(s20)로")
+        # 사용자 반복 지적(2026-11-06·11-27·12-03·12-04): 거버닝이 장표를 소개·안내하거나
+        # ("다음은 ~입니다", "~에 적었습니다", "~을 보여줍니다/짚습니다/제시합니다")
+        # 내용 없는 '~합니다'로 끝난다. 거버닝은 결론이다: "X는 ~입니다", "~해야 합니다",
+        # "~이 필요합니다", "~했습니다", "~하고 있습니다".
+        meta = gr.get("meta", {})
+        if meta.get("enabled", True) and not g["el"].get("data-governing-exempt"):
+            m = re.search(meta["pattern"], text) if meta.get("pattern") else None
+            v = re.search(meta["verb_pattern"], text) if meta.get("verb_pattern") else None
+            if m:
+                rep.add(meta.get("level", "ERROR"), "G10", p.index,
+                        f"거버닝이 장표를 소개·안내합니다('{m.group(0).strip()}') — 결론 문장으로: "
+                        f"'X는 ~입니다' · '~해야 합니다' · '~이 필요합니다' · '~했습니다'")
+            elif v:
+                rep.add(meta.get("level", "ERROR"), "G10", p.index,
+                        f"거버닝이 '{v.group(0)}'로 끝나는 서술입니다 — 현황은 '~하고 있습니다', "
+                        f"제언은 '~해야 합니다·~이 필요합니다', 우리가 한 일은 '~했습니다'로")
+        # 2026-11-27 사용자: 본문 글자를 키우면 거버닝도 키우거나 적어도 비슷해야 한다.
+        bs = gr.get("body_size", {})
+        if bs.get("enabled", True):
+            body = _body_text_size(p, fam, _native_parts(p))
+            if body > g["size"] + bs.get("tolerance_px", 0.3):
+                rep.add(bs.get("level", "ERROR"), "G11", p.index,
+                        f"본문 글자({body:g}px)가 거버닝({g['size']:g}px)보다 큽니다 — 거버닝을 본문 이상으로 "
+                        f"키우거나 본문을 거버닝 이하로(채움은 줄간격·상자 높이로)")
         if not re.search(gr["number_pattern"], text):
             rep.add("INFO", "G07", p.index, "거버닝에 수치가 없습니다(현황·판단 장표면 핵심 수치 1개 권장)")
         reg = detect_register(text.rstrip(" ."), gr)
@@ -843,6 +950,18 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
         top, c = Counter(layouts).most_common(1)[0]
         if c / len(layouts) > st["max_share_single_layout"] and len(layouts) >= 6:
             rep.add("WARN", "S01", 0, f"본문의 {c/len(layouts):.0%}가 한 레이아웃({top})입니다")
+    # 사용자 반복 지적(2026-10-21~12-04, 7회): 도식화 없이 표 하나·글 나열만인 장표가 많다.
+    # 교육·제안·설명 덱은 ERROR, 벤치마킹·보고(감점 문항 표 등)는 경고.
+    pp = st.get("plain_pages", {})
+    if pp.get("enabled", True) and len(content) >= pp.get("min_pages", 4):
+        plain = [p.index for p in content if p.governing is not None and _plain_page(p, fam, _native_parts(p))]
+        share = len(plain) / len(content)
+        if share > pp.get("max_share", 0.5):
+            level = "ERROR" if (deck_type or "") in pp.get("error_deck_types", []) else "WARN"
+            rep.add(level, "S05", 0,
+                    f"도식 없는 장표(글 나열·표 하나뿐)가 {len(plain)}/{len(content)}장({share:.0%}, 허용 "
+                    f"{pp.get('max_share', 0.5):.0%})입니다 — P{', P'.join(str(i) for i in plain[:12])}: "
+                    f"단계·비교·구조를 카드·흐름·매트릭스 도식으로 바꾸세요")
     # R01 (content-requirements) supersedes S03 for the report types it covers.
     covered = content_spec is not None and deck_type in content_spec["report_types"]
     if deck_type:
@@ -871,6 +990,7 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
         levels = {"CB01": "WARN", "CB02": "ERROR", "CB03": "ERROR", "CB05": "WARN", "CB06": "WARN", "CB07": "ERROR",
                   "CB08": "ERROR", "CB09": "ERROR", "CB10": "WARN", "CB11": "ERROR",
                   "CB12": "ERROR",  # 2026-12-04 사용자: 같은 개체는 같은 글자 크기
+                  "CB13": "ERROR",  # 2026-10-21~11-27 사용자 4회: 개체끼리 윗선·아랫선이 안 맞음
                   **lb.get("levels", {})}
         try:
             import content_balance_check as cb
@@ -967,15 +1087,21 @@ def main(argv=None) -> int:
     ap.add_argument("--family", default=None, help="innergen_basic|innergen_basic_slim|innergen_basic_proposal|innergen_lecture|innergen_lecture_v20|innergen_business|innergen_final_report|nhn_final_report|innercarry (default: design_profile_v17.json + chrome detection)")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--json", type=Path, default=None)
+    ap.add_argument("--no-write", action="store_true",
+                    help="check only: do not write <project>/analysis/innergen_qaqc_report.* (use for trial runs on someone else's project)")
     args = ap.parse_args(argv)
     rules = json.loads(RULES_PATH.read_text(encoding="utf-8"))
     rep, summary = run(args.project, args.deck_type, args.register, args.family, rules, args.business_type)
-    write_report(args.project, rep, summary, args.json)
+    if args.no_write:
+        if args.json:
+            args.json.write_text(json.dumps({"summary": summary, "items": rep.items}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    else:
+        write_report(args.project, rep, summary, args.json)
     for it in rep.items:
         if it["level"] == "INFO":
             continue
         print(f"[{it['level']}] {it['code']} P{it['page']:02d} {it['message']}")
-    print(f"[innergen_qaqc] family {summary.get('family')} · {summary.get('deck_type') or '-'} × {summary.get('business_type') or '-'} · {summary.get('pages')} pages · ERROR {summary.get('errors')} · WARN {summary.get('warnings')} · INFO {summary.get('infos')} · report: {args.project / 'analysis/innergen_qaqc_report.md'}")
+    print(f"[innergen_qaqc] family {summary.get('family')} · {summary.get('deck_type') or '-'} × {summary.get('business_type') or '-'} · {summary.get('pages')} pages · ERROR {summary.get('errors')} · WARN {summary.get('warnings')} · INFO {summary.get('infos')} · report: {'(--no-write, 저장 안 함)' if args.no_write else args.project / 'analysis/innergen_qaqc_report.md'}")
     if summary.get("errors") or (args.strict and summary.get("warnings")):
         print("[innergen_qaqc] FAIL")
         return 1

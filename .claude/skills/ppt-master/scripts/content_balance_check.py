@@ -51,6 +51,11 @@ Finds recurring spacing defects in authored SVG pages, before PPTX export:
        cells. Authored tables export with one alignment (centre, or style.align),
        so this fires only for tables that opt out (style.uniform_align: false) or
        come from a source PPTX. TOC tables are exempt.
+  CB13 개체 선 어긋남 (ERROR, 2026-10-21~11-27 user, 4 times) — boxes side by side
+       in one row (sharing 80% of the taller one's height) whose top or bottom
+       edges differ by 0.6–6 px. Larger offsets are deliberate; a box larger by
+       the same amount above and below (same centre) is an emphasis box. Snap the
+       edges to one y; `data-balance-exempt="<reason>"` on a rect opts it out.
 
 Gaps are measured on visible glyph bounds, not on text-box bounds: a line's
 ink spans baseline - 0.78em to baseline + 0.12em for Hangul (0.72em / 0.02em
@@ -1037,6 +1042,46 @@ def analyse_toc(items: list[Item], cw: float, ch: float, page: str,
                    note=f"목차 영역이 y{last:.0f}에서 끝나 바닥선(y{floor:.0f})까지 {void:.0f}px가 비어 있음 — 행 간격을 늘려 영역을 채우세요")
 
 
+EDGE_MISS_MIN, EDGE_MISS_MAX = 0.6, 6.0   # CB13: edges this far apart look like a slip, not a design
+EDGE_PEER_OVERLAP = 0.8                  # CB13: same row = shares 80% of the taller box's height
+
+
+def analyse_edges(items: list[Item], cw: float, ch: float, page: str) -> list[Finding]:
+    """CB13 개체 선 어긋남 — boxes standing side by side in one row whose top or bottom
+    edges miss each other by 0.6–6 px (2026-10-21~11-27 user, 4 times: "개체끼리 선이 안 맞는다").
+
+    Bigger offsets are a deliberate layout; a box taller by the same amount above and below
+    (same centre) is a deliberate emphasis box. Nested boxes, table cells and boxes marked
+    data-balance-exempt are not peers."""
+    boxes = [it for it in items if it.kind == "rect" and it.table is None
+             and (it.fill not in ("", "NONE", "TRANSPARENT") or it.el.get("stroke"))
+             and it.w >= 40 and it.h >= 24 and it.w < cw * 0.9 and it.h < ch * 0.9
+             and not it.el.get("data-balance-exempt")]
+    out: list[Finding] = []
+    seen: set[tuple] = set()
+    for i, a in enumerate(boxes):
+        for b in boxes[i + 1:]:
+            if a.x0 < b.x1 and b.x0 < a.x1:            # stacked / nested, not side by side
+                continue
+            if min(a.y1, b.y1) - max(a.y0, b.y0) < EDGE_PEER_OVERLAP * max(a.h, b.h):
+                continue
+            top, bottom = abs(a.y0 - b.y0), abs(a.y1 - b.y1)
+            if abs((a.y0 + a.y1) - (b.y0 + b.y1)) <= 1.0 and top > 0.3:   # centred emphasis box
+                continue
+            for name, d, ya, yb in (("윗선", top, a.y0, b.y0), ("아랫선", bottom, a.y1, b.y1)):
+                if not EDGE_MISS_MIN < d <= EDGE_MISS_MAX:
+                    continue
+                key = (name, round(min(ya, yb), 1), round(max(ya, yb), 1))
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(Finding("CB13", page, (round(min(a.x0, b.x0), 1), round(min(ya, yb), 1),
+                                                  round(max(a.x1, b.x1) - min(a.x0, b.x0), 1), round(d, 1)), 0.0, 0.0,
+                                   note=f"나란한 상자의 {name}이 {d:.1f}px 어긋납니다(y{ya:g} vs y{yb:g}, "
+                                        f"x{a.x0:g}·x{b.x0:g} 상자) — 같은 줄 상자는 {name}을 맞추세요"))
+    return out
+
+
 def _footer_floor(items: list[Item], cw: float, ch: float, below: float = 0.0) -> float:
     """Footer line: a rule whose id names the footer, else a wide low rule under `below`."""
     rules = [it for it in items if it.kind in ("line", "rect") and it.h < 2.5 and it.w >= cw * 0.5]
@@ -1194,6 +1239,8 @@ def check_file(path: Path, fix: bool, template: bool = False) -> list[Finding]:
             if f:
                 findings.append(f)
         findings.extend(analyse_text_fill(items, cw, ch, path.name))
+        if not root.get("data-balance-exempt"):
+            findings.extend(analyse_edges(items, cw, ch, path.name))
     changed = False
     if not template:
         # Row bands count here: a wide one-line box (Q1–Q8 rows) can still wrap too early.
@@ -1281,7 +1328,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"[content_balance] {len(files)} pages · CB01 {sum(f.code == 'CB01' for f in all_f)} · "
           f"CB02 {sum(f.code == 'CB02' for f in all_f)} · CB03 {sum(f.code == 'CB03' for f in all_f)} · "
           f"CB04 {sum(f.code == 'CB04' for f in all_f)} · "
-          + "".join(f"{c} {sum(f.code == c for f in all_f)} · " for c in ("CB08", "CB09", "CB10", "CB11", "CB12")) +
+          + "".join(f"{c} {sum(f.code == c for f in all_f)} · " for c in ("CB08", "CB09", "CB10", "CB11", "CB12", "CB13")) +
           f"fixed {len(all_f) - open_n} · open {open_n} · exempt {len(exempt)}")
     if args.json:
         args.json.write_text(json.dumps([{k: v for k, v in f.__dict__.items() if k != "items"} for f in all_f],
