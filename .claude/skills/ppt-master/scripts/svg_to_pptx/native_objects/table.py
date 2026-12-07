@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+import unicodedata
+from dataclasses import dataclass, replace
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -835,12 +837,226 @@ def _table_merge_attrs(
     return (" " + " ".join(attrs)) if attrs else ""
 
 
+_TOC_TABLE_RX = re.compile(r"toc|목차", re.I)
+
+# Auto line spacing (2026-12-07 user rule, same recipe as content_balance_check CB09):
+# a multi-line body row whose text fills < 50% of its height gets more line spacing,
+# one value for the whole table body, at most 150%, never past 92% of any row.
+_ROW_FILL_MIN = 0.50
+_ROW_FILL_GOAL = 0.75
+_ROW_FILL_MAX = 0.92
+_LINE_SPACING_MAX = 150
+_SINGLE_LINE = 1.2          # PowerPoint single line = 1.2 × font size
+_PT_EMU = 12700
+
+
+def _char_em(ch: str) -> float:
+    if ch == " ":
+        return 0.28
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 0.93
+    return 0.62 if ch.isupper() else 0.55
+
+
+def _estimated_lines(text: str, size_pt: float, width_pt: float) -> int:
+    """Greedy word wrap with conservative glyph widths (Hangul 0.93 em, Latin 0.55 em)."""
+    lines = 0
+    for para in (text or "").split("\n"):
+        width, n = 0.0, 1
+        for word in para.split(" "):
+            w = sum(_char_em(c) for c in word) * size_pt
+            add = w if width == 0 else w + 0.28 * size_pt
+            if width and width + add > width_pt:
+                n += 1
+                width = w
+            else:
+                width += add
+        lines += n
+    return lines
+
+
+def _auto_line_spacing(
+    table_rows: list[list[Any]],
+    header_rows: int,
+    grid_widths: list[int],
+    row_heights: list[int],
+    body_font_hpt: int,
+    style: dict[str, Any],
+) -> int | None:
+    """One body line spacing (percent) for the table, or None to keep single spacing."""
+    setting = style.get("line_spacing", "auto")
+    if setting in (False, 0, "off", "none"):
+        return None
+    if isinstance(setting, (int, float)) and not isinstance(setting, bool):
+        return int(setting) if 80 <= setting <= 300 else None
+    rows: list[tuple[int, float]] = []          # (max lines, single-spaced fill) per multi-line body row
+    for row_idx in range(header_rows, len(table_rows)):
+        inner_h = row_heights[row_idx] / _PT_EMU
+        best_n, best_fill = 0, 0.0
+        for col_idx, cell in enumerate(table_rows[row_idx]):
+            if col_idx >= len(grid_widths):
+                break
+            data = _cell_payload(cell)
+            if int(data.get("row_span") or 1) > 1 or int(data.get("col_span") or 1) > 1:
+                continue                       # merged cells span other rows/columns: not judged
+            paragraphs = _table_cell_paragraphs(data)
+            text = "\n".join(p.text for p in paragraphs) if paragraphs else str(data.get("text") or "")
+            if not text.strip():
+                continue
+            size = (_font_size_hpt(data.get("font_size"), 18) if "font_size" in data else body_font_hpt) / 100
+            pad = {s: (_table_padding_value(data, style, s) or default) / _PT_EMU
+                   for s, default in (("left", 91440), ("right", 91440), ("top", 45720), ("bottom", 45720))}
+            n = _estimated_lines(text, size, max(1.0, grid_widths[col_idx] / _PT_EMU - pad["left"] - pad["right"]))
+            fill = n * _SINGLE_LINE * size / max(1.0, inner_h - pad["top"] - pad["bottom"])
+            if fill > best_fill:
+                best_n, best_fill = n, fill
+        if best_n >= 2:
+            rows.append((best_n, best_fill))
+    if not rows or min(f for _, f in rows) >= _ROW_FILL_MIN:
+        return None
+    want = max(_ROW_FILL_GOAL / f for _, f in rows if f < _ROW_FILL_MIN)
+    cap = min(_ROW_FILL_MAX / f for _, f in rows)
+    pct = int(min(_LINE_SPACING_MAX / 100, want, cap) * 100) // 5 * 5
+    return pct if pct >= 110 else None
+
+
+_CELL_ORPHAN_RATIO = 0.35       # a last line under 35% of the cell width is a dangling word
+# PowerPoint's real glyphs are narrower than the estimate, so it pulls more onto the first
+# line and can strand a word the estimate did not: an estimated last line under half the
+# cell is re-broken too.
+_CELL_RISK_RATIO = 0.50
+_CELL_FITS_ONE_LINE = 1.08      # estimate within 8% of the cell width: treat as one line
+_SEPARATORS = frozenset(("·", "ㆍ", "→", "←", "+", "/", "|", "-", "–", "—", "=", "×"))
+_CELL_WRAP_MARGIN = 0.95
+
+
+def _balanced_cell_lines(text: str, size_pt: float, width_pt: float, max_lines: int = 99) -> list[str] | None:
+    """Even line breaks for a plain-text cell paragraph whose last wrapped line would dangle.
+
+    PowerPoint wraps table cells greedily, so "…· 시나리오 / · 시점" leaves one word alone.
+    When the conservative estimate says the paragraph wraps and the last line is short, the
+    same number of lines is laid out at the smallest width that holds them (2026-12-07 user rule).
+    """
+    words: list[str] = []
+    for w in (text or "").split(" "):
+        if not w:
+            continue
+        if words and w in _SEPARATORS:
+            words[-1] += " " + w          # never start a line with a lone "·" or "→"
+        else:
+            words.append(w)
+    if len(words) < 3 or "\n" in text or width_pt <= 0:
+        return None
+    widths = [sum(_char_em(c) for c in w) * size_pt for w in words]
+    space = 0.28 * size_pt
+    limit = width_pt * _CELL_WRAP_MARGIN
+
+    def breaks(cap: float) -> list[list[str]]:
+        lines, cur, cur_w = [], [], 0.0
+        for w, ww in zip(words, widths):
+            add = ww if not cur else cur_w + space + ww
+            if cur and add > cap:
+                lines.append(cur)
+                cur, cur_w = [w], ww
+            else:
+                cur, cur_w = cur + [w], add
+        lines.append(cur)
+        return lines
+
+    if max(widths) > limit:
+        return None
+    if sum(widths) + space * (len(words) - 1) <= _CELL_FITS_ONE_LINE * width_pt:
+        return None                       # near one line: PowerPoint's narrower glyphs keep it on one
+    greedy = breaks(limit)
+    if len(greedy) < 2 or len(greedy) > max_lines:
+        return None                       # one line, or no height for explicit lines
+    last = sum(widths[len(words) - len(greedy[-1]):]) + space * (len(greedy[-1]) - 1)
+    if last >= _CELL_RISK_RATIO * width_pt:
+        return None
+    lo, hi = max(widths), limit
+    for _ in range(24):
+        mid = (lo + hi) / 2
+        if len(breaks(mid)) <= len(greedy):
+            hi = mid
+        else:
+            lo = mid
+    return [" ".join(line) for line in breaks(hi)]
+
+
+_CONTINUES = ("·", "ㆍ", ",", "(", "→", "+", "/", "및", "와", "과")
+_WRAPPED_LINE = 0.70            # a paragraph this full of the cell width was a wrapped line
+
+
+def _join_wrapped_paragraphs(paragraphs: list[Any], size_pt: float, width_pt: float) -> list[Any]:
+    """Merge plain paragraphs that are one sentence hand-wrapped into lines.
+
+    Authors often type each visual line of a cell as its own paragraph; PowerPoint then keeps
+    "…· 시나리오" / "· 시점" apart. A paragraph that nearly fills the cell followed by a short
+    fragment, or one ending in a joining mark, is the same sentence: join it so the cell can
+    be broken evenly. Paragraphs with run formatting are left alone."""
+    if width_pt <= 0 or len(paragraphs) < 2:
+        return list(paragraphs)
+
+    def fmt(p: Any) -> Any:
+        """'plain' for unformatted text, the shared run format, or None when runs differ."""
+        if p.runs is None:
+            return "plain"
+        forms = {replace(r, text="") for r in p.runs}
+        return next(iter(forms)) if len(forms) == 1 else None
+
+    def text_of(p: Any) -> str:
+        return p.text if p.runs is None else "".join(r.text for r in p.runs)
+
+    def width(text: str, f: Any) -> float:
+        size = (f.font_size / 100) if f not in ("plain", None) and f.font_size else size_pt
+        return sum(_char_em(c) for c in text) * size
+
+    out = [paragraphs[0]]
+    for p in paragraphs[1:]:
+        prev = out[-1]
+        f_prev, f_cur = fmt(prev), fmt(p)
+        prev_t, cur_t = text_of(prev).rstrip(), text_of(p).strip()
+        if (f_prev is None or f_prev != f_cur or not prev_t or not cur_t or prev.align != p.align
+                or width(prev_t, f_prev) < _WRAPPED_LINE * width_pt):
+            out.append(p)
+            continue
+        if width(cur_t, f_cur) < _CELL_ORPHAN_RATIO * width_pt or prev_t.endswith(_CONTINUES):
+            joined = f"{prev_t} {cur_t}"
+            out[-1] = (_TableParagraph(joined, prev.align) if f_prev == "plain"
+                       else _TableParagraph(joined, prev.align, (replace(f_prev, text=joined),)))
+        else:
+            out.append(p)
+    return out
+
+
+def _ppr(align: str | None, line_pct: int | None) -> str:
+    attr = f' algn="{align}"' if align else ""
+    if line_pct:
+        return f'<a:pPr{attr}><a:lnSpc><a:spcPct val="{line_pct * 1000}"/></a:lnSpc></a:pPr>'
+    return f"<a:pPr{attr}/>"
+
+
+def uniform_table_align(table_id: str, style: dict[str, Any], preserve_source_style: bool) -> str | None:
+    """One horizontal alignment for every cell of an authored table, or None to keep per-cell values.
+
+    2026-12-07 user rule: a table whose columns mix left and centred cells reads as unfinished,
+    so authored tables use one alignment, centred unless ``style.align`` names another. Source-PPTX
+    tables (1:1 routes), TOC tables (chapter/section titles stay left) and tables that set
+    ``style.uniform_align: false`` keep their per-cell alignment.
+    """
+    if preserve_source_style or style.get("uniform_align") is False or _TOC_TABLE_RX.search(table_id or ""):
+        return None
+    align = str(style.get("align") or "ctr")
+    return align if align in {"l", "ctr", "r"} else "ctr"
+
+
 def _build_native_table(elem: ET.Element, ctx: ConvertContext, payload: dict[str, Any]) -> ShapeResult:
     table_rows, col_count, merge_layout = _validate_table_payload(payload)
     header_rows = _table_header_rows(payload, len(table_rows))
     preserve_source_style = elem.get("data-pptx-native-source") == "pptx"
 
     style = payload.get("style") if isinstance(payload.get("style"), dict) else {}
+    table_align = uniform_table_align(elem.get("id") or "", style, preserve_source_style)
     header_fill = _clean_hex(style.get("header_fill"), "#1F4E79")
     header_text = _clean_hex(style.get("header_text"), "#FFFFFF")
     body_fill = _clean_hex(style.get("body_fill"), "#FFFFFF")
@@ -876,6 +1092,9 @@ def _build_native_table(elem: ET.Element, ctx: ConvertContext, payload: dict[str
     )
 
     grid_xml = "".join(f'<a:gridCol w="{width}"/>' for width in grid_widths)
+    body_line_pct = None if preserve_source_style else _auto_line_spacing(
+        table_rows, header_rows, grid_widths, row_heights, body_font_size, style,
+    )
     rows_xml: list[str] = []
     for row_idx, row in enumerate(table_rows):
         is_header = row_idx < header_rows
@@ -918,9 +1137,30 @@ def _build_native_table(elem: ET.Element, ctx: ConvertContext, payload: dict[str
                     cell_data.get("color"),
                     header_text if is_header else body_text,
                 )
-                align = str(cell_data.get("align") or ("ctr" if is_header else "l"))
+                align = table_align or str(cell_data.get("align") or ("ctr" if is_header else "l"))
             if align not in {"l", "ctr", "r"}:
                 align = "l"
+            line_pct = None if is_header else body_line_pct
+            span = max(1, int(cell_data.get("col_span") or 1))
+            free_pt = (sum(grid_widths[col_idx:col_idx + span])
+                       - (_table_padding_value(cell_data, style, "left") or 91440)
+                       - (_table_padding_value(cell_data, style, "right") or 91440)) / _PT_EMU
+
+            rspan = max(1, int(cell_data.get("row_span") or 1))
+            inner_h_pt = (sum(row_heights[row_idx:row_idx + rspan])
+                          - (_table_padding_value(cell_data, style, "top") or 45720)
+                          - (_table_padding_value(cell_data, style, "bottom") or 45720)) / _PT_EMU
+
+            def cell_runs(text: str, **kw: Any) -> str:
+                """One run, or evenly broken runs joined by <a:br/> when the last line would dangle."""
+                size_hpt = kw.get("font_size") or body_font_size
+                pitch = _SINGLE_LINE * size_hpt / 100 * (line_pct or 100) / 100
+                lines = None if preserve_source_style else _balanced_cell_lines(
+                    text, size_hpt / 100, free_pt, max(1, int(inner_h_pt // pitch)))
+                if not lines:
+                    return _table_text_run(text, **kw)
+                return "<a:br/>".join(_table_text_run(line, **kw) for line in lines)
+
             paragraphs = _table_cell_paragraphs(cell_data)
             if preserve_source_style:
                 bold = (
@@ -949,10 +1189,8 @@ def _build_native_table(elem: ET.Element, ctx: ConvertContext, payload: dict[str
                     "" if cell_data.get("text") is None
                     else str(cell_data.get("text"))
                 )
-                paragraph_props = (
-                    f'<a:pPr algn="{align}"/>' if align != "l" else "<a:pPr/>"
-                )
-                text_run_xml = _table_text_run(
+                paragraph_props = _ppr(align if align != "l" else None, line_pct)
+                text_run_xml = cell_runs(
                     text,
                     color=color,
                     bold=bold,
@@ -966,15 +1204,20 @@ def _build_native_table(elem: ET.Element, ctx: ConvertContext, payload: dict[str
                 )
             else:
                 paragraph_parts: list[str] = []
+                if not preserve_source_style:
+                    paragraphs = _join_wrapped_paragraphs(
+                        paragraphs, (cell_font_size or body_font_size) / 100, free_pt,
+                    )
                 for paragraph in paragraphs:
-                    paragraph_align = paragraph.align or align
-                    paragraph_props = (
-                        f'<a:pPr algn="{paragraph_align}"/>'
-                        if paragraph.align is not None or paragraph_align != "l"
-                        else "<a:pPr/>"
+                    paragraph_align = table_align or paragraph.align or align
+                    paragraph_props = _ppr(
+                        paragraph_align
+                        if (paragraph.align is not None and not table_align) or paragraph_align != "l"
+                        else None,
+                        line_pct,
                     )
                     if paragraph.runs is None:
-                        text_run_xml = _table_text_run(
+                        text_run_xml = cell_runs(
                             paragraph.text,
                             color=color,
                             bold=bold,
@@ -984,9 +1227,8 @@ def _build_native_table(elem: ET.Element, ctx: ConvertContext, payload: dict[str
                             theme_color_spec=ctx.theme_color_spec,
                         )
                     else:
-                        text_run_xml = "".join(
-                            _table_text_run(
-                                run.text,
+                        def run_kw(run: _TableRun) -> dict[str, Any]:
+                            return dict(
                                 color=run.color or color,
                                 bold=run.bold if run.bold is not None else bold,
                                 font_size=(
@@ -1003,8 +1245,15 @@ def _build_native_table(elem: ET.Element, ctx: ConvertContext, payload: dict[str
                                 alt_language=run.alt_lang,
                                 exact_font_face=run.font_family is not None,
                             )
-                            for run in paragraph.runs
-                        )
+
+                        if len(paragraph.runs) == 1:
+                            # One formatting for the whole paragraph: it may be broken evenly.
+                            only = paragraph.runs[0]
+                            text_run_xml = cell_runs(only.text, **run_kw(only))
+                        else:
+                            text_run_xml = "".join(
+                                _table_text_run(run.text, **run_kw(run)) for run in paragraph.runs
+                            )
                     paragraph_parts.append(
                         f"<a:p>{paragraph_props}{text_run_xml}</a:p>"
                     )

@@ -47,8 +47,10 @@ Finds recurring spacing defects in authored SVG pages, before PPTX export:
        multi-line cells whose fullest cell fills less than 50%.
   CB10 상자 글 작음 (small box text) — multi-line box text below 8 pt
        (10-inch slide; scaled with the canvas width).
-  CB11 표 단답형 칸 왼쪽 정렬 — every body cell of a native-table column is a
-       short phrase (≤ 2 lines, no sentence ending) but left-aligned: center it.
+  CB11 표 정렬 섞임 (ERROR, 2026-12-07 user) — one table mixes left and centred
+       cells. Authored tables export with one alignment (centre, or style.align),
+       so this fires only for tables that opt out (style.uniform_align: false) or
+       come from a source PPTX. TOC tables are exempt.
 
 Gaps are measured on visible glyph bounds, not on text-box bounds: a line's
 ink spans baseline - 0.78em to baseline + 0.12em for Hangul (0.72em / 0.02em
@@ -681,8 +683,8 @@ def tidy_card(c: Item, items: list[Item], page: str, fix: bool,
         if changed:
             return out, True                  # re-measure before the next pass
         for t in content:
-            if not t.is_text or not _plain_text(t.el):
-                continue
+            if not t.is_text or not _plain_text(t.el) or t.el.get("data-balance-exempt"):
+                continue                      # exempt: an intended break (a name list, a two-line label)
             n = rejoin_lines(t.el if fix else copy.deepcopy(t.el), t, c, content)
             if n:
                 out.append(Finding("CB07", page, box, 0.0, 0.0, fixed=fix,
@@ -764,7 +766,6 @@ BODY_STEP_PT = 9.0                      # first step up when the box has room
 BOX_INSET_Y = 0.0                       # fill is judged on the whole box height (calibration basis)
 BOX_INSET_X = 9.6                       # PPT default left/right inset (7.2 pt)
 SENTENCE_END = ("다", "다.", ".", "요", "요.", "함", "음")
-SHORT_CELL_MAX = 0.90                   # CB11: widest line ≤ 90% of the column (else alignment shows no gap)
 
 
 def _box_lines(texts: list[Item]) -> list[tuple[float, float, str, float]]:
@@ -826,34 +827,45 @@ def _table_meta(table: ET.Element) -> Optional[dict]:
         return None
 
 
-def _left_short_columns(table: ET.Element) -> list[int]:
-    """CB11: body columns left-aligned although every cell is a short phrase (≤ 2 lines, no sentence)."""
+TOC_TABLE_RX = re.compile(r"toc|목차", re.I)
+
+
+def _auto_table_spacing(table: ET.Element) -> bool:
+    """True when the exporter will set this table's body line spacing itself (style.line_spacing unset/"auto")."""
+    if table.get("data-pptx-native-source") == "pptx":
+        return False
+    return ((_table_meta(table) or {}).get("style") or {}).get("line_spacing", "auto") == "auto"
+
+
+def _mixed_alignment(table: ET.Element) -> Optional[str]:
+    """CB11 (2026-12-07 user rule): one table, one horizontal alignment.
+
+    The exporter (svg_to_pptx native table) now writes every cell of an authored table with
+    one alignment — centred unless style.align names another — so only tables that opt out
+    (style.uniform_align: false, source-PPTX tables) can still mix. TOC tables are exempt.
+    Returns a description of the mix, or None."""
     meta = _table_meta(table)
-    if not meta:
-        return []
+    if not meta or TOC_TABLE_RX.search(table.get("id") or ""):
+        return None
+    style = meta.get("style") or {}
+    if style.get("uniform_align") is not False and table.get("data-pptx-native-source") != "pptx":
+        return None
     rows = meta.get("rows") or []
-    out = []
-    for j in range(max((len(r) for r in rows), default=0)):
-        cells = [r[j] for r in rows if j < len(r) and isinstance(r[j], dict)]
-        texts = [["".join(run.get("text", "") for run in p.get("runs", [])).strip()
-                  for p in c.get("paragraphs", [])] for c in cells]
-        texts = [[s for s in t if s] for t in texts]
-        filled = [(c, t) for c, t in zip(cells, texts) if t]
-        if len(filled) < 2:
-            continue
-        aligns = {(p.get("align") or c.get("align") or meta.get("style", {}).get("align") or "l")
-                  for c, _ in filled for p in c.get("paragraphs", [])}
-        if aligns != {"l"}:
-            continue
-        widths = meta.get("column_widths") or []
-        size = float((meta.get("style") or {}).get("font_size") or 12)
-        pad = (meta.get("style") or {}).get("padding") or {}
-        free = (float(widths[j]) - float(pad.get("left", 6)) - float(pad.get("right", 6))) if j < len(widths) else 0.0
-        widest = max(_text_width(s, size) for _, t in filled for s in t)
-        if (all(len(t) <= 2 and not any(s.endswith(SENTENCE_END) for s in t) for _, t in filled)
-                and (free <= 0 or widest <= SHORT_CELL_MAX * free)):
-            out.append(j + 1)
-    return out
+    header = int(meta.get("header_rows", 1) or 0)
+    seen: dict[str, int] = {}
+    for r in rows[header:]:
+        for c in r:
+            if not isinstance(c, dict):
+                continue
+            paras = c.get("paragraphs") or [{"text": c.get("text", "")}]
+            for p in paras:
+                text = (p.get("text") or "".join(run.get("text", "") for run in p.get("runs", []))).strip()
+                if text:
+                    a = p.get("align") or c.get("align") or style.get("align") or "l"
+                    seen[a] = seen.get(a, 0) + 1
+    if len(seen) < 2:
+        return None
+    return " · ".join(f"{a} {n}칸" for a, n in sorted(seen.items()))
 
 
 def _body_size(lines) -> float:
@@ -959,6 +971,13 @@ def analyse_text_fill(items: list[Item], cw: float, ch: float, page: str) -> lis
         limit = TABLE_FILL_MIN if tid else BOX_FILL_MIN
         if best >= limit:
             continue
+        if tid and _auto_table_spacing(c.table):
+            # The exporter raises the table's body line spacing up to 150% (1.8 × size) by
+            # itself; only rows that stay under-filled even then need a shorter row.
+            pitch = _fill_of(ls, c.h)[1]
+            size = max(l[1] for l in ls)
+            if pitch > 0 and best * max(1.0, BOX_PITCH * size / pitch) >= limit:
+                continue
         x0 = min(m.x0 for m, _ in members)
         x1 = max(m.x1 for m, _ in members)
         box = (round(x0, 1), round(c.y0, 1), round(x1 - x0, 1), round(c.h, 1))
@@ -979,11 +998,11 @@ def analyse_text_fill(items: list[Item], cw: float, ch: float, page: str) -> lis
         if tb is None or id(tb) in seen:
             continue
         seen.add(id(tb))
-        cols = _left_short_columns(tb)
-        if cols and not re.search(r"toc|목차", (tb.get("id") or "") + " " + page, re.I):
+        mix = _mixed_alignment(tb)
+        if mix and not TOC_TABLE_RX.search(page):
             out.append(Finding("CB11", page, (0, 0, 0, 0), 0.0, 0.0,
-                               note=f"표 '{tb.get('id') or ''}' {', '.join(map(str, cols))}열: 단답형 칸이 왼쪽 정렬 — "
-                                    "가운데 정렬(문장형 칸만 왼쪽)"))
+                               note=f"표 '{tb.get('id') or ''}' 정렬이 섞임({mix}) — 표 하나는 한 정렬(가운데)로 통일: "
+                                    "style.uniform_align을 지우면 내보낼 때 모두 가운데로 맞춰집니다"))
     return out
 
 

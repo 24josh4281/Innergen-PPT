@@ -11,7 +11,8 @@ PowerPoint can be checked without its SVG source:
   CB09 표 행 여백 — multi-line table row whose fullest cell fills < 50%
   CB10 상자 글 작음 — multi-line box/cell text below 8 pt on a 10-inch slide
        (scaled with the slide width)
-  CB11 표 단답형 칸 왼쪽 정렬 — body column of short phrases left-aligned
+  CB11 표 정렬 섞임 — one non-TOC table mixes left and centred body cells
+       (2026-12-07 user: one table, one alignment); `--fix` centres them
   CB12 같은 묶음 글자 크기 불일치 (ERROR) — boxes of one shape (same fill,
        width and height) carry different body sizes; `--fix` never grows one
        box alone: a size step goes to every sibling or none (2026-12-04 user)
@@ -25,7 +26,7 @@ content_balance_check.py so the SVG gate and this check agree.
 Usage:
     python3 scripts/pptx_fill_check.py deck.pptx [--pages 3,5-9] [--json out.json] [--strict]
 
-`--strict` exits 1 when a CB08 is left (use it as an export gate).
+`--strict` exits 1 when an ERROR (CB08, CB09, CB11, CB12) is left (use it as an export gate).
 
 Dependencies: lxml
 """
@@ -299,22 +300,18 @@ def check_slide(root, sw: float, sh: float, page: int) -> list[dict]:
                 out.append({"code": "CB09", "page": page, "fill": round(best, 2),
                             "msg": f"표 '{name}' {ri + 1}행(높이 {rh:.0f}pt) 여러 줄 칸 글이 {best:.0%}만 채움 — "
                                    "글자 한 단계 키우기 · 줄간격 150%, 그래도 남으면 행 높이를 줄여 본문 영역에 돌려주세요"})
-        short_left = []
-        for j, cells in sorted(col_cells.items()):
-            filled = [[p for p in ps if p["text"].strip()] for ps in cells]
-            filled = [ps for ps in filled if ps]
-            if len(filled) < 2:
-                continue
-            if any((p["algn"] or "l") != "l" for ps in filled for p in ps):
-                continue
-            if all(sum(p["lines"] for p in ps) <= 2 and not any(p["text"].strip().endswith(cb.SENTENCE_END) for p in ps)
-                   for ps in filled):
-                ratio = max(p["widest"] for ps in filled for p in ps) / max(1.0, cols[j] - 14.4)
-                if ratio <= cb.SHORT_CELL_MAX:      # a nearly full line looks the same either way
-                    short_left.append((j + 1, ratio))
-        if short_left and not is_toc:
+        # CB11 (2026-12-07 user rule): one table, one alignment — mixed left/centred columns read as unfinished.
+        seen: dict[str, int] = {}
+        for cells in col_cells.values():
+            for ps in cells:
+                for p in ps:
+                    if p["text"].strip():
+                        a = p["algn"] or "l"
+                        seen[a] = seen.get(a, 0) + 1
+        if len(seen) > 1 and not is_toc:
             out.append({"code": "CB11", "page": page, "fill": None,
-                        "msg": f"표 '{name}' " + ", ".join(f"{j}열({r:.0%})" for j, r in short_left) + ": 단답형 칸이 왼쪽 정렬 — 가운데 정렬(문장형 칸만 왼쪽)"})
+                        "msg": f"표 '{name}' 정렬이 섞임(" + " · ".join(f"{a} {n}칸" for a, n in sorted(seen.items()))
+                               + ") — 표 하나는 한 정렬(가운데)로 통일(--fix가 가운데로 맞춤)"})
     if small:
         out.append({"code": "CB10", "page": page, "fill": None,
                     "msg": f"여러 줄 상자·칸 글 {small}곳이 {floor:g}pt 미만 — 본문은 {floor:g}pt 이상, 칸이 남으면 {cb.BODY_STEP_PT * scale:g}pt"})
@@ -444,8 +441,29 @@ def _apply(r: dict, f: float, pct: int | None) -> None:
         _q(_q(el["sp"], "p:txBody"), "a:bodyPr").set("anchor", "ctr")
 
 
+def center_tables(root) -> int:
+    """CB11 fix: every paragraph of every non-TOC table on the slide centred. Returns paragraphs changed."""
+    n = 0
+    for gf in root.iter("{%s}graphicFrame" % NS["p"]):
+        nv = _q(gf, "p:nvGraphicFramePr/p:cNvPr")
+        if nv is not None and re.search(r"toc|목차", nv.get("name") or "", re.I):
+            continue
+        for p in gf.iter("{%s}p" % NS["a"]):
+            if not "".join(t.text or "" for t in p.iter("{%s}t" % NS["a"])).strip():
+                continue
+            ppr = p.find("a:pPr", NS)
+            if ppr is None:
+                ppr = etree.SubElement(p, "{%s}pPr" % NS["a"])
+                p.remove(ppr)
+                p.insert(0, ppr)
+            if ppr.get("algn") != "ctr":
+                ppr.set("algn", "ctr")
+                n += 1
+    return n
+
+
 def fix(path: Path, out: Path, pages: str | None = None) -> list[str]:
-    """Write a copy of `path` with CB08 groups re-typed. The source file is never changed."""
+    """Write a copy of `path` with CB08 groups re-typed and CB11 tables centred. The source file is never changed."""
     if out.resolve() == path.resolve():
         raise SystemExit("--fix 는 원본을 덮어쓰지 않습니다: 다른 파일 이름을 주세요")
     z = zipfile.ZipFile(path)
@@ -464,8 +482,14 @@ def fix(path: Path, out: Path, pages: str | None = None) -> list[str]:
             continue
         name = t if t.startswith("ppt/") else "ppt/" + t.lstrip("/").replace("ppt/", "", 1)
         root = etree.fromstring(z.read(name))
-        hits = [f for f in check_slide(root, sw, sh, i) if f["code"] == "CB08"]
+        found = check_slide(root, sw, sh, i)
+        if any(f["code"] == "CB11" for f in found):
+            log.append(f"p{i}: 표 정렬 통일 → 가운데 {center_tables(root)}칸")
+            changed[name] = b""
+        hits = [f for f in found if f["code"] == "CB08"]
         if not hits:
+            if name in changed:
+                changed[name] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
             continue
         families: dict[float, list[dict]] = {}
         for f in hits:
@@ -514,7 +538,9 @@ def check(path: Path, pages: str | None = None) -> list[dict]:
     return out
 
 
-LEVEL = {"CB08": "ERROR", "CB09": "WARN", "CB10": "WARN", "CB11": "WARN", "CB12": "ERROR"}
+# 2026-12-07 user: table-row whitespace (CB09) and mixed table alignment (CB11) kept coming back as
+# warnings, so they block like CB08/CB12.
+LEVEL = {"CB08": "ERROR", "CB09": "ERROR", "CB10": "WARN", "CB11": "ERROR", "CB12": "ERROR"}
 
 
 def main(argv=None) -> int:
@@ -522,7 +548,7 @@ def main(argv=None) -> int:
     ap.add_argument("pptx", type=Path)
     ap.add_argument("--pages", help="e.g. 3,5-9")
     ap.add_argument("--json", type=Path)
-    ap.add_argument("--strict", action="store_true", help="exit 1 when a CB08 (ERROR) is left")
+    ap.add_argument("--strict", action="store_true", help="exit 1 when an ERROR code is left")
     ap.add_argument("--fix", type=Path, metavar="OUT.pptx",
                     help="write a copy with CB08 rows re-typed (size step, line spacing ≤150%%, no new wraps), then re-check it")
     args = ap.parse_args(argv)
@@ -543,7 +569,7 @@ def main(argv=None) -> int:
     if args.json:
         public = [{k: v for k, v in f.items() if not k.startswith("_")} for f in found]
         args.json.write_text(json.dumps(public, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return 1 if args.strict and (counts["CB08"] or counts["CB12"]) else 0
+    return 1 if args.strict and any(counts[c] for c, lv in LEVEL.items() if lv == "ERROR") else 0
 
 
 if __name__ == "__main__":
