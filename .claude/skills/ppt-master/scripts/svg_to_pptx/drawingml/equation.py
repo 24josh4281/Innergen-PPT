@@ -86,7 +86,9 @@ def convert_equation(elem: ET.Element, ctx: ConvertContext) -> ShapeResult:
         f'<a:ext cx="{px_to_emu(width)}" cy="{px_to_emu(height)}"/></a:xfrm>'
     )
     body_pr = (
-        '<a:bodyPr wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" rtlCol="0">'
+        # anchor=ctr (CB17, 2026-12-08): the box is sized from an estimate taller than PowerPoint
+        # draws, so a top anchor left the spare height under the equation.
+        '<a:bodyPr wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" rtlCol="0" anchor="ctr">'
         '<a:spAutoFit/></a:bodyPr>'
     )
     shape_id = ctx.claim_shape_id(elem.get('data-pptx-shape-id'), elem.get('data-pptx-shape-scope'))

@@ -706,6 +706,18 @@ def inject_pptx(src: Path, spec: dict[str, Any], out: Path) -> tuple[int, list[s
         with zipfile.ZipFile(out, "x", zipfile.ZIP_DEFLATED) as zout:
             for info in zin.infolist():
                 zout.writestr(info, patched[info.filename])
+    # Sub/superscripts make a table row taller than its text-only layout (CB16, 2026-12-08): fit rows
+    # inside the table frame so the grown table does not run into the shape below it.
+    try:
+        from pptx_fill_check import fit_pptx
+        fitted, left = fit_pptx(out)
+    except Exception as exc:  # the fit must never lose the injected deck
+        print(f"WARN   CB16 table fit skipped: {exc}", file=sys.stderr)
+    else:
+        for note in fitted:
+            print(f"FIX    CB16 {note}")
+        for f in left:
+            print(f"ERROR  CB16 p{f['page']}: {f['msg']}", file=sys.stderr)
     return total, missing
 
 

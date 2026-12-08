@@ -16,6 +16,25 @@ PowerPoint can be checked without its SVG source:
   CB12 같은 묶음 글자 크기 불일치 (ERROR) — boxes of one shape (same fill,
        width and height) carry different body sizes; `--fix` never grows one
        box alone: a size step goes to every sibling or none (2026-12-04 user)
+  CB14 글자 가림 (ERROR) — a text line runs under an opaque picture drawn above
+       it (2026-12-07 user: a two-line cover title cut by the cover illustration);
+       `--fix` brings the text to the front
+  CB15 제목·본문 한 개체 (ERROR, 2026-12-07 user) — a filled, left-aligned box whose own
+       text holds a heading paragraph and two or more body lines: with little data it
+       squeezes into the middle. Split it into a heading shape fixed at the top and a
+       body shape whose line spacing fills the rest (report only; rebuild from the SVG).
+  CB16 넘침·겹침 (ERROR, 2026-12-08 user) — PowerPoint never clips: a table row grows to
+       its text, text runs past its box. Shapes are placed in slide coordinates (groups,
+       mc:AlternateContent) and the drawn height is estimated (Office Math included); a
+       table that grows into another shape, box text more than 3 pt outside its box, or a
+       text line over another text or shape is reported. `--fix` (and fit_pptx(), run by
+       svg_to_pptx and office_equations.inject_pptx) fits rows inside the table frame,
+       lowering cell top/bottom margins in 0.2 pt steps down to 1.8 pt when needed.
+  CB17 수식 상하 여백 (ERROR, 2026-12-08 user) — an Office Math box alone in its filled
+       frame sits with unequal space above and below (|above − below| > max(2.5 pt, 8% of
+       the frame)); ink heights measured on 26 PowerPoint equations. `--fix` and fit_pptx()
+       anchor the box at its centre and centre it in the frame; svg_to_pptx now writes
+       equation boxes with anchor="ctr".
 
 Fill = Σ(lines × line pitch + space before) ÷ (height − top/bottom inset).
 Lines are estimated from the box width (Hangul ≈ 0.93 em, Latin ≈ 0.5 em);
@@ -26,7 +45,8 @@ content_balance_check.py so the SVG gate and this check agree.
 Usage:
     python3 scripts/pptx_fill_check.py deck.pptx [--pages 3,5-9] [--json out.json] [--strict]
 
-`--strict` exits 1 when an ERROR (CB08, CB09, CB11, CB12) is left (use it as an export gate).
+`--strict` exits 1 when an ERROR (CB08, CB09, CB11, CB12, CB14, CB15, CB16, CB17) is left (use it as an export gate).
+`--codes CB14` limits the check, `--fix` and `--strict` to the listed codes.
 
 Dependencies: lxml
 """
@@ -34,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import sys
 import unicodedata
@@ -66,6 +87,48 @@ def _char_em(ch: str) -> float:
     return 0.62 if ch.isupper() else 0.5
 
 
+M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+A14_NS = "http://schemas.microsoft.com/office/drawing/2010/main"
+
+
+def _math_pitch(m, size: float) -> float:
+    """Line pitch of an Office Math run. Measured in PowerPoint 2026-12-08 on 8 pt table cells: a
+    subscript without descenders (V_bld, h_RP) keeps 1.2 em, one with a comma 1.25 em (e_inv,fl),
+    one with a descender 1.31 em (V_ppe); fractions and n-ary operators stack two levels."""
+    tags = {etree.QName(e).localname for e in m.iter(f"{{{M_NS}}}*")}
+    if tags & {"f", "eqArr", "m"}:
+        return 2.4 * size
+    if tags & {"nary", "limLow", "limUpp", "func"}:
+        return 2.0 * size
+    k = SINGLE
+    for s in m.iter(f"{{{M_NS}}}sub", f"{{{M_NS}}}sup"):
+        low = "".join(t.text or "" for t in s.iter(f"{{{M_NS}}}t"))
+        if etree.QName(s).localname == "sup" or re.search(r"[gjpqy]", low):
+            k = max(k, 1.31)
+        elif re.search(r"[,;()\[\]]", low):
+            k = max(k, 1.25)
+    if tags & {"sPre", "acc", "bar"}:
+        k = max(k, 1.31)
+    return k * size
+
+
+def _math_width(e) -> float:
+    """Width of Office Math in em: stacked parts (fraction, limits) count once, scripts at 70%."""
+    tag = etree.QName(e).localname
+    if tag == "t":
+        return sum(_char_em(c) for c in e.text or "")
+    kids = [k for k in e if isinstance(k.tag, str) and not etree.QName(k).localname.endswith("Pr")]
+    if tag == "f":
+        return max((_math_width(k) for k in kids), default=0.0) + 0.3
+    if tag in ("sub", "sup", "lim"):
+        return 0.7 * sum(_math_width(k) for k in kids)
+    if tag in ("sSubSup", "sPre"):
+        parts = {etree.QName(k).localname: _math_width(k) for k in kids}
+        return parts.get("e", 0.0) + max(parts.get("sub", 0.0), parts.get("sup", 0.0))
+    return sum(_math_width(k) for k in kids)
+
+
 def _para(p, width_pt: float) -> dict:
     """lines, pitch (pt), space before (pt), size (pt), algn, text, widest line (pt)."""
     szs = [int(r.get("sz")) / 100 for r in p.iter("{%s}rPr" % NS["a"]) if r.get("sz")]
@@ -87,19 +150,31 @@ def _para(p, width_pt: float) -> dict:
         if x is not None:
             bef = int(x.get("val")) / 100
     segs, cur = [], ""
+    widths, w_cur = [], 0.0
+    math = 0.0
     for el in p:
         tag = etree.QName(el).localname
         if tag == "br":
             segs.append(cur)
-            cur = ""
+            widths.append(w_cur)
+            cur, w_cur = "", 0.0
         elif tag in ("r", "fld"):
-            cur += "".join(t.text or "" for t in el.iter("{%s}t" % NS["a"]))
+            s = "".join(t.text or "" for t in el.iter("{%s}t" % NS["a"]))
+            cur += s
+            w_cur += sum(_char_em(c) for c in s) * size
+        elif tag == "m":                          # a14:m Office Math run (office_equations.py)
+            cur += "".join(t.text or "" for t in el.iter("{%s}t" % M_NS))
+            w_cur += _math_width(el) * size
+            math = max(math, _math_pitch(el, size))
     segs.append(cur)
+    widths.append(w_cur)
     text = "".join(segs)
-    widths = [sum(_char_em(c) for c in s) * size for s in segs]
-    lines = sum(max(1, -(-int(w) // max(1, int(width_pt)))) for w in widths) if text.strip() else 0
+    parts = [(max(1, -(-int(w) // max(1, int(width_pt)))), w) for w in widths] if text.strip() else []
+    lines = sum(n for n, _ in parts)
+    if math:
+        pitch = max(pitch, math)
     return {"lines": lines, "pitch": pitch, "bef": bef if lines else 0.0, "size": size,
-            "algn": ppr.get("algn") if ppr is not None else None, "text": text,
+            "algn": ppr.get("algn") if ppr is not None else None, "text": text, "math": bool(math), "parts": parts,
             "widest": min(max(widths, default=0.0), width_pt)}
 
 
@@ -277,7 +352,7 @@ def check_slide(root, sw: float, sh: float, page: int) -> list[dict]:
                 span = int(tc.get("gridSpan", "1"))
                 w = sum(cols[ci:ci + span])
                 j = ci
-                ci += span
+                ci += 1                              # covered hMerge cells keep their own <a:tc>
                 if tc.get("hMerge") or tc.get("vMerge") or int(tc.get("rowSpan", "1")) > 1:
                     continue
                 pr = _q(tc, "a:tcPr")
@@ -462,8 +537,9 @@ def center_tables(root) -> int:
     return n
 
 
-def fix(path: Path, out: Path, pages: str | None = None) -> list[str]:
-    """Write a copy of `path` with CB08 groups re-typed and CB11 tables centred. The source file is never changed."""
+def fix(path: Path, out: Path, pages: str | None = None, codes: set[str] | None = None) -> list[str]:
+    """Write a copy of `path` with CB08 groups re-typed, CB11 tables centred and CB14 text brought to the
+    front (only `codes`, when given). The source file is never changed."""
     if out.resolve() == path.resolve():
         raise SystemExit("--fix 는 원본을 덮어쓰지 않습니다: 다른 파일 이름을 주세요")
     z = zipfile.ZipFile(path)
@@ -482,7 +558,18 @@ def fix(path: Path, out: Path, pages: str | None = None) -> list[str]:
             continue
         name = t if t.startswith("ppt/") else "ppt/" + t.lstrip("/").replace("ppt/", "", 1)
         root = etree.fromstring(z.read(name))
-        found = check_slide(root, sw, sh, i)
+        found = [f for f in check_slide(root, sw, sh, i) if codes is None or f["code"] in codes]
+        if codes is None or "CB14" in codes:
+            covered = hidden_text(root, z, name)
+            if covered:
+                log.append(f"p{i}: 그림에 가려진 글 {bring_front(covered)}개 → 맨 앞으로")
+                changed[name] = b""
+        if codes is None or "CB16" in codes or "CB17" in codes:
+            fixes = ((fit_tables(root) if codes is None or "CB16" in codes else [])
+                     + (center_equations(root) if codes is None or "CB17" in codes else []))
+            for note in fixes:
+                log.append(f"p{i}: {note}")
+                changed[name] = b""
         if any(f["code"] == "CB11" for f in found):
             log.append(f"p{i}: 표 정렬 통일 → 가운데 {center_tables(root)}칸")
             changed[name] = b""
@@ -509,6 +596,153 @@ def fix(path: Path, out: Path, pages: str | None = None) -> list[str]:
     return log
 
 
+# ---- CB14 글자 가림 (2026-12-07 user): text drawn under a picture that covers it ----------
+# A cover title grew from one line to two and ran under the opaque (white-backed) cover
+# illustration placed above it, so the bottom of the last line was cut. Shapes paint in
+# document order, so a picture later in spTree that overlaps a text line and is opaque
+# there hides that text.
+R_EMBED = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
+
+
+def _slide_parts(z, name: str) -> dict[str, str]:
+    """rId → zip member of a slide's relationships."""
+    folder, file = name.rsplit("/", 1)
+    try:
+        rels = etree.fromstring(z.read(f"{folder}/_rels/{file}.rels"))
+    except KeyError:
+        return {}
+    out = {}
+    for r in rels:
+        t = r.get("Target") or ""
+        if r.get("TargetMode") == "External":
+            continue
+        out[r.get("Id")] = t.lstrip("/") if t.startswith("/") else posixpath.normpath(posixpath.join(folder, t))
+    return out
+
+
+def _line_rects(sp, g) -> list[tuple[float, float, float, float, str]]:
+    """Estimated glyph rect (x0, y0, x1, y1 pt) of every text line in a shape, with its text."""
+    tb = _q(sp, "p:txBody")
+    bp = _q(tb, "a:bodyPr")
+    l, t, r, b = (_ins(bp, k, d) for k, d in (("lIns", 7.2), ("tIns", 3.6), ("rIns", 7.2), ("bIns", 3.6)))
+    free_w = max(1.0, g[2] - l - r)
+    wrap_w = 1e9 if bp is not None and bp.get("wrap") == "none" else free_w
+    rows = []                                    # (offset, width, size, pitch, algn, text)
+    y = 0.0
+    for p in tb.findall("a:p", NS):
+        info = _para(p, wrap_w)
+        if not info["lines"]:
+            y += info["pitch"]
+            continue
+        y += info["bef"] if rows else 0.0
+        segs, cur = [], ""
+        for el in p:
+            tag = etree.QName(el).localname
+            if tag == "br":
+                segs.append(cur)
+                cur = ""
+            elif tag in ("r", "fld"):
+                cur += "".join(x.text or "" for x in el.iter("{%s}t" % NS["a"]))
+        segs.append(cur)
+        for s in segs:
+            w = sum(_char_em(c) for c in s) * info["size"]
+            n = max(1, -(-int(w) // max(1, int(wrap_w))))
+            for k in range(n):
+                lw = min(wrap_w, w - k * wrap_w) if k == n - 1 else wrap_w
+                rows.append((y, min(lw, free_w), info["size"], info["pitch"], info["algn"], s))
+                y += info["pitch"]
+    if not rows:
+        return []
+    anchor = (bp.get("anchor") if bp is not None else None) or "t"
+    inner = g[3] - t - b
+    top = g[1] + t + {"t": 0.0, "ctr": 0.5, "b": 1.0}.get(anchor, 0.0) * (inner - y)
+    out = []
+    for off, w, size, pitch, algn, s in rows:
+        x0 = g[0] + l + {"ctr": 0.5, "r": 1.0}.get(algn or "l", 0.0) * (free_w - w)
+        y0 = top + off + max(0.0, pitch - SINGLE * size) / 2   # extra line spacing sits around the glyphs
+        out.append((x0, y0 + 0.1 * size, x0 + w, y0 + 1.1 * size, s))
+    return out
+
+
+def _opaque(blob: bytes, crop: tuple[float, ...], pg, rect) -> float:
+    """Share of opaque pixels of a picture inside rect (pt). 1.0 for images without alpha."""
+    try:
+        from PIL import Image
+        import io
+        im = Image.open(io.BytesIO(blob))
+        im.load()
+    except Exception:
+        return 1.0                               # unreadable (EMF etc.): assume it covers
+    has_alpha = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
+    if not has_alpha:
+        return 1.0
+    a = im.convert("RGBA").getchannel("A")
+    W, H = a.size
+    cl, ct, cr, cbm = crop
+    fx = lambda x: (cl + (x - pg[0]) / pg[2] * (1 - cl - cr)) * W   # noqa: E731
+    fy = lambda y: (ct + (y - pg[1]) / pg[3] * (1 - ct - cbm)) * H   # noqa: E731
+    box = (max(0, int(fx(rect[0]))), max(0, int(fy(rect[1]))), min(W, int(fx(rect[2])) + 1), min(H, int(fy(rect[3])) + 1))
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return 0.0
+    hist = a.crop(box).histogram()
+    total = sum(hist)
+    return sum(hist[33:]) / total if total else 0.0
+
+
+def hidden_text(root, z, name: str) -> list[dict]:
+    """CB14 rows: text lines that a later (higher) opaque picture covers by ≥ 1 pt each way."""
+    parts = _slide_parts(z, name)
+    tree = root.find(".//p:cSld/p:spTree", NS)
+    if tree is None:
+        return []
+    texts, out = [], []
+    for el in tree.iter("{%s}sp" % NS["p"], "{%s}pic" % NS["p"]):
+        if el.getparent() is not tree:           # group children use group coordinates
+            continue
+        g = _xfrm(el)
+        if g is None:
+            continue
+        if etree.QName(el).localname == "sp":
+            x = el.find("p:spPr/a:xfrm", NS)
+            if _q(el, "p:txBody") is not None and not (x is not None and int(x.get("rot", "0")) % 21600000):
+                lines = _line_rects(el, g)
+                if lines:
+                    texts.append((el, lines))
+            continue
+        blip = el.find("p:blipFill/a:blip", NS)
+        if blip is None or blip.get(R_EMBED) not in parts:
+            continue
+        src = el.find("p:blipFill/a:srcRect", NS)
+        crop = tuple(int(src.get(k, "0")) / 100000 if src is not None else 0.0 for k in ("l", "t", "r", "b"))
+        pname = el.find("p:nvPicPr/p:cNvPr", NS).get("name")
+        for sp, lines in texts:
+            for x0, y0, x1, y1, s in lines:
+                rect = (max(x0, g[0]), max(y0, g[1]), min(x1, g[0] + g[2]), min(y1, g[1] + g[3]))
+                if rect[2] - rect[0] < 1 or rect[3] - rect[1] < 1:
+                    continue
+                share = _opaque(z.read(parts[blip.get(R_EMBED)]), crop, g, rect)
+                if share < 0.01:
+                    continue
+                out.append({"code": "CB14", "page": None, "fill": None, "_sp": sp, "_pic": el,
+                            "msg": f"글 '{s.strip()[:18]}' 일부({rect[2] - rect[0]:.0f}×{rect[3] - rect[1]:.0f}pt)가 "
+                                   f"위에 놓인 그림 '{pname}'에 가려짐 — 글을 맨 앞으로 보내고(--fix), "
+                                   "그림과 겹치지 않게 그림을 줄이거나 옮기세요"})
+                break
+    return out
+
+
+def bring_front(found: list[dict]) -> int:
+    """Move each covered text shape just above the highest picture that covers it."""
+    moved = 0
+    for sp in {id(f["_sp"]): f["_sp"] for f in found}.values():
+        pics = [f["_pic"] for f in found if f["_sp"] is sp]
+        parent = sp.getparent()
+        last = max(pics, key=parent.index)
+        last.addnext(sp)
+        moved += 1
+    return moved
+
+
 def _pages(spec: str | None, total: int) -> set[int]:
     if not spec:
         return set(range(1, total + 1))
@@ -517,6 +751,487 @@ def _pages(spec: str | None, total: int) -> set[int]:
         a, _, b = part.partition("-")
         keep.update(range(int(a), int(b or a) + 1))
     return keep
+
+
+# ---- CB15 제목·본문 한 개체 (2026-12-07 user) ------------------------------------
+def _run_lines(p) -> dict | None:
+    """One paragraph as a styled line for cb._heading_over: text, all-bold, fills, size."""
+    runs = []
+    for r in p.findall("a:r", NS):
+        t = "".join(x.text or "" for x in r.iter("{%s}t" % NS["a"]))
+        if not t.strip():
+            continue
+        rpr = _q(r, "a:rPr")
+        bold = rpr is not None and rpr.get("b") == "1"
+        clr = rpr.find("a:solidFill/*", NS) if rpr is not None else None
+        fill = "#" + (clr.get("val") or "000000").upper() if clr is not None and clr.get("val") else "#000000"
+        size = int(rpr.get("sz")) / 100 if rpr is not None and rpr.get("sz") else DEF_SIZE
+        runs.append((t, bold, fill, size))
+    if not runs:
+        return None
+    text = "".join(t for t, *_ in runs).strip()
+    ppr = _q(p, "a:pPr")
+    if ppr is not None and _q(ppr, "a:buChar") is not None:
+        text = "▪" + text                        # a native bullet is body, never a heading
+    return {"text": text, "bold": all(b for _, b, _, _ in runs),
+            "fill": {f for *_, f, _ in runs}, "size": max(s for *_, s in runs)}
+
+
+def heading_in_body(root, sw: float, sh: float, page: int) -> list[dict]:
+    """CB15: a filled box whose own text holds a heading paragraph and its body lines."""
+    out = []
+    scale = sw / 720.0
+    for sp in root.iter("{%s}sp" % NS["p"]):
+        g = _xfrm(sp)
+        tb = _q(sp, "p:txBody")
+        if g is None or tb is None or not _visible(sp) or g[3] < cb.HEAD_BOX_MIN_H * 0.75 * scale:
+            continue
+        lines = [ln for ln in (_run_lines(p) for p in tb.findall("a:p", NS)) if ln]
+        if len(lines) < 3 or not cb._heading_over(lines[0], lines[1:]):
+            continue
+        bp = _q(tb, "a:bodyPr")
+        algn = {(_q(p, "a:pPr").get("algn") if _q(p, "a:pPr") is not None else None) for p in tb.findall("a:p", NS)}
+        if algn == {"ctr"}:
+            continue                             # a centred summary tile (judged by CB08 instead)
+        anchor = bp.get("anchor") if bp is not None else None
+        out.append({"code": "CB15", "page": page, "fill": None,
+                    "msg": f"상자(높이 {g[3]:.0f}pt) 하나에 제목 '{lines[0]['text'][:14]}'과 본문 {len(lines) - 1}줄"
+                           f"{'(세로 가운데 정렬)' if anchor == 'ctr' else ''} — 데이터가 적으면 위아래가 비고 가운데로 몰립니다. "
+                           "제목은 위에 고정한 별도 도형, 본문은 별도 도형으로 나누고 줄간격으로 채우세요"})
+    return out
+
+
+# ---- CB16 넘침·겹침 (2026-12-08 user): a table or text box drawn taller than it was laid out --------
+# PowerPoint never clips: a table row grows to fit its text (8 pt + 3.6 pt top/bottom margins needs
+# 16.8 pt, the layout gave 16.3 pt), and a text box's lines run past its bottom. With more content
+# the grown table ran 2 pt under the case box below it (물리적리스크 산식 v2 p8). The check places every
+# shape in slide coordinates (groups included), estimates the height PowerPoint will draw and reports
+# a table or text that reaches into another shape or out of its own box.
+OVERLAP_TOL = 1.0               # pt; estimates are within ~0.6 pt of PowerPoint on the 12-08 deck
+INK_W_SLACK = 1.04              # drawn width ≈ estimate ÷ 1.04 (Plex titles run ~4% narrower, Pretendard ~0%)
+TEXT_X_TOL = 3.0                # pt; estimated line widths run wide, so side overlaps need more
+BOX_OUT_TOL = 3.0               # pt of ink past the box edge before it reads as spilling out
+THIN = 4.0                      # pt; accent bars and divider rules beside text are not obstacles
+CELL_MIN_MARGIN = 1.8           # pt; --fix lowers cell top/bottom margins to this before giving up
+WRAP_SLACK = 1.08               # PowerPoint glyphs run a little narrower than the estimate: a line up to
+                                # 8% over the width still fits, as in the table exporter (_CELL_FITS_ONE_LINE)
+
+
+def _walk(tree, tf=(0.0, 0.0, 1.0, 1.0)):
+    """(element, tag, (x, y, w, h)) in slide points for every drawn shape; mc:Fallback skipped."""
+    for el in tree:
+        if not isinstance(el.tag, str):
+            continue
+        tag = etree.QName(el).localname
+        if tag == "AlternateContent":
+            choice = el.find(f"{{{MC_NS}}}Choice")
+            if choice is not None:
+                yield from _walk(choice, tf)
+            continue
+        if tag == "grpSp":
+            x = el.find("p:grpSpPr/a:xfrm", NS)
+            sub = tf
+            if x is not None and x.find("a:off", NS) is not None and x.find("a:chExt", NS) is not None:
+                off, ext = x.find("a:off", NS), x.find("a:ext", NS)
+                cho, che = x.find("a:chOff", NS), x.find("a:chExt", NS)
+                sx = int(ext.get("cx")) / max(1, int(che.get("cx")))
+                sy = int(ext.get("cy")) / max(1, int(che.get("cy")))
+                ox = (int(off.get("x")) - int(cho.get("x")) * sx) / PT
+                oy = (int(off.get("y")) - int(cho.get("y")) * sy) / PT
+                sub = (tf[0] + tf[2] * ox, tf[1] + tf[3] * oy, tf[2] * sx, tf[3] * sy)
+            yield from _walk(el, sub)
+        elif tag in ("sp", "graphicFrame", "pic", "cxnSp"):
+            g = _xfrm(el)
+            if g is not None:
+                yield el, tag, (tf[0] + tf[2] * g[0], tf[1] + tf[3] * g[1], tf[2] * g[2], tf[3] * g[3])
+
+
+def _drawn_h(paras: list[dict]) -> float:
+    """Block height PowerPoint lays out: _block minus a third of the last line's extra spacing
+    (150% spacing, 3 lines of 11.2 pt: 58.2 pt drawn vs 60.5 pt; exact 24.2 pt × 2 at 10.1 pt: 44.5 vs 48.4)."""
+    ps = [p for p in paras if p["lines"]]
+    if not ps:
+        return 0.0
+    if ps[-1]["math"]:
+        return _block(paras)[1]                  # a taller math line is glyph height, not spacing
+    return _block(paras)[1] - max(0.0, ps[-1]["pitch"] - SINGLE * ps[-1]["size"]) / 3
+
+
+def _cell_margins(tc) -> tuple[float, float, float, float]:
+    pr = _q(tc, "a:tcPr")
+    ml, mr, mt, mb = (_ins(pr, k, d) for k, d in (("marL", 7.2), ("marR", 7.2), ("marT", 3.6), ("marB", 3.6)))
+    return ml, mr, mt, mb
+
+
+def _row_needs(tbl, margin: float | None = None) -> list[tuple[float, float]]:
+    """(laid-out height, height PowerPoint draws) per row, in pt. `margin` replaces top/bottom margins."""
+    cols = [int(c.get("w")) / PT for c in tbl.findall("a:tblGrid/a:gridCol", NS)]
+    out = []
+    for tr in tbl.findall("a:tr", NS):
+        rh = int(tr.get("h")) / PT
+        need, ci = 0.0, 0
+        for tc in tr.findall("a:tc", NS):
+            span = int(tc.get("gridSpan", "1"))
+            w = sum(cols[ci:ci + span])
+            ci += 1                              # covered hMerge cells keep their own <a:tc>
+            if tc.get("hMerge") or tc.get("vMerge") or int(tc.get("rowSpan", "1")) > 1:
+                continue
+            ml, mr, mt, mb = _cell_margins(tc)
+            if margin is not None:
+                mt, mb = min(mt, margin), min(mb, margin)
+            paras = [_para(p, max(1.0, w - ml - mr) * WRAP_SLACK) for p in tc.findall("a:txBody/a:p", NS)]
+            n, h = _block(paras)[0], _drawn_h(paras)
+            if not n:                            # an empty cell still holds one line of its size
+                h = max((SINGLE * p["size"] for p in paras), default=SINGLE * DEF_SIZE)
+            need = max(need, h + mt + mb)
+        out.append((rh, max(rh, need)))
+    return out
+
+
+def _text_extent(sp, r) -> tuple[list[tuple[float, float, float, float]], float] | None:
+    """(ink rectangle per paragraph, overflow pt past the inner height) or None.
+
+    Ink, not line boxes: PowerPoint sets each baseline at ~80% of the line pitch; glyphs rise ~0.75 em
+    above it and drop ~0.15 em below, so wide line spacing is room, not overflow (12-08 BoundTop check).
+    One rectangle per paragraph keeps a short heading line clear of a badge beside it."""
+    tb = _q(sp, "p:txBody")
+    if tb is None:
+        return None
+    bp = _q(tb, "a:bodyPr")
+    if bp is not None and _q(bp, "a:normAutofit") is not None:
+        return None                              # PowerPoint shrinks the text to fit
+    l, t, rr, b = (_ins(bp, k, d) for k, d in (("lIns", 7.2), ("tIns", 3.6), ("rIns", 7.2), ("bIns", 3.6)))
+    free_w = max(1.0, r[2] - l - rr)
+    nowrap = bp is not None and bp.get("wrap") == "none"
+    paras = [_para(p, 1e9 if nowrap else free_w * WRAP_SLACK) for p in tb.findall("a:p", NS)]
+    n, h, _ = _block(paras)
+    if not n:
+        return None
+    inner = r[3] - t - b
+    anchor = (bp.get("anchor") if bp is not None else None) or "t"
+    y = {"ctr": r[1] + t + (inner - h) / 2, "b": r[1] + r[3] - b - h}.get(anchor, r[1] + t)
+    rects, first = [], True
+    h_drawn = _drawn_h(paras)
+    for p in paras:
+        if not p["lines"]:
+            continue
+        if not first:
+            y += p["bef"]
+        first = False
+        for k, sw in p["parts"]:                 # one rectangle per hard line break
+            if nowrap:                           # an equation box is sized to its equation
+                w = free_w if p["math"] else sw / INK_W_SLACK
+            else:
+                w = min(sw / INK_W_SLACK, free_w) if k == 1 else free_w
+            left = {"ctr": r[0] + l + (free_w - w) / 2, "r": r[0] + r[2] - rr - w}.get(p["algn"] or "l", r[0] + l)
+            rects.append((left, y + 0.8 * p["pitch"] - 0.75 * p["size"],
+                          left + w, y + k * p["pitch"] - 0.2 * p["pitch"] + 0.15 * p["size"]))
+            y += k * p["pitch"]
+    return rects, h_drawn - inner
+
+
+def _union(rects):
+    return (min(q[0] for q in rects), min(q[1] for q in rects), max(q[2] for q in rects), max(q[3] for q in rects))
+
+
+def _cut_any(a_rects, b_rects, x_tol: float = OVERLAP_TOL) -> tuple[float, float] | None:
+    """Largest overlap (width, height) between any two rectangles beyond the tolerances, else None."""
+    best = None
+    for a in a_rects:
+        for b in b_rects:
+            cw, ch = _cut(a, b)
+            if cw > x_tol and ch > OVERLAP_TOL and (best is None or cw * ch > best[0] * best[1]):
+                best = (cw, ch)
+    return best
+
+
+def _cut(a, b) -> tuple[float, float]:
+    """Overlap (width, height) of two (x0, y0, x1, y1) rectangles."""
+    return min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
+
+
+def _inside(inner, outer, tol: float = OVERLAP_TOL) -> bool:
+    return (inner[0] >= outer[0] - tol and inner[1] >= outer[1] - tol
+            and inner[2] <= outer[2] + tol and inner[3] <= outer[3] + tol)
+
+
+def _label(el) -> str:
+    txt = "".join(t.text or "" for t in el.iter("{%s}t" % NS["a"])).strip()
+    if txt:
+        return f"'{txt[:14]}'"
+    nv = el.find(".//p:cNvPr", NS)
+    return f"'{nv.get('name')}'" if nv is not None else "도형"
+
+
+def overlap_check(root, sw: float, sh: float, page: int) -> list[dict]:
+    """CB16: tables grown past their layout and text past its box, reaching into another shape."""
+    items = []                       # (el, tag, box rect, drawn rect, ink rects, grow or overflow pt)
+    for el, tag, r in _walk(_q(root, "p:cSld/p:spTree")):
+        box = (r[0], r[1], r[0] + r[2], r[1] + r[3])
+        if tag == "cxnSp" or r[2] <= 0.5 or r[3] <= 0.5:
+            continue                             # lines and hairlines: dividers may touch text
+        if tag == "graphicFrame":
+            tbl = el.find(".//a:tbl", NS)
+            if tbl is None:
+                items.append((el, tag, box, box, None, 0.0))
+                continue
+            rows = _row_needs(tbl)
+            grow = sum(n for _, n in rows) - sum(h for h, _ in rows)
+            items.append((el, "tbl", box, (box[0], box[1], box[2], box[3] + max(0.0, grow)), None, grow))
+            continue
+        ext = _text_extent(el, r) if tag == "sp" else None
+        vis = tag == "pic" or (tag == "sp" and _visible(el))
+        if ext is None and not vis:
+            continue
+        items.append((el, tag if vis else "txt", box, box if vis else None, ext[0] if ext else None,
+                      ext[1] if ext else 0.0))
+    out, seen = [], set()
+    for i, (el, tag, box, drawn, ink, grow) in enumerate(items):
+        if tag == "tbl" and grow > OVERLAP_TOL / 2:
+            hits = []                            # (overlap pt, label) of shapes the grown rows reach
+            for j, (el2, _t2, _b2, drawn2, ink2, _) in enumerate(items):
+                if j == i or (drawn2 and _inside(box, drawn2)):
+                    continue                     # the table's own panel or the slide background
+                for other in ([drawn2] if drawn2 else []) + [ink2 or []]:
+                    other = other if isinstance(other, list) else [other]
+                    now, was = _cut_any([drawn], other), _cut_any([box], other)
+                    if now and not was:
+                        seen.add((i, j))
+                        hits.append((now[1], _label(el2)))
+                        break
+            if hits:
+                depth = max(h for h, _ in hits)
+                names = ", ".join(lb for _, lb in hits[:3]) + (f" 외 {len(hits) - 3}개" if len(hits) > 3 else "")
+                out.append({"code": "CB16", "page": page, "fill": None,
+                            "msg": f"표 {_label(el)[:16]}… 칸 글 높이 때문에 PowerPoint에서 {grow:.1f}pt 늘어나 "
+                                   f"아래 개체({names})와 {depth:.1f}pt 겹침 — --fix가 행 높이를 글에 맞춰 틀 안에서 나누고, "
+                                   "그래도 모자라면 칸 글을 줄이거나 표 아래 개체를 내리세요"})
+            elif drawn[3] > sh + OVERLAP_TOL:
+                out.append({"code": "CB16", "page": page, "fill": None,
+                            "msg": f"표 {_label(el)[:16]}… PowerPoint에서 {grow:.1f}pt 늘어나 장표 아래로 넘침"})
+        if not ink:
+            continue
+        text = _union(ink)
+        # text past its own box (visible card) or out of the card it sits on
+        host = min((it for k, it in enumerate(items) if k != i and it[3] is not None and _inside(box, it[3])
+                    and it[1] != "tbl"), key=lambda it: (it[3][2] - it[3][0]) * (it[3][3] - it[3][1]), default=None)
+        frame = drawn if drawn is not None else (host[3] if host else None)
+        if frame is not None and grow > OVERLAP_TOL and not _inside(text, frame):
+            past = max(frame[1] - text[1], text[3] - frame[3], 0.0)
+            if past > BOX_OUT_TOL:
+                out.append({"code": "CB16", "page": page, "fill": None,
+                            "msg": f"{_label(el)} 글이 상자보다 {grow:.1f}pt 길어 상자 밖으로 {past:.1f}pt 넘침 — "
+                                   "글을 줄이거나 상자를 키우세요(글자 크기는 같은 묶음과 맞춤)"})
+                continue
+        hits = []
+        for j, (el2, tag2, box2, drawn2, ink2, _) in enumerate(items):
+            if j == i or (j, i) in seen or (i, j) in seen:
+                continue
+            for other, kind in ((ink2, "글"), ([drawn2] if drawn2 else None, "개체")):
+                if not other:
+                    continue
+                if kind == "개체" and (tag2 == "pic" or min(box2[2] - box2[0], box2[3] - box2[1]) < THIN
+                                      or _inside(box, drawn2) or _inside(drawn2, box) or _inside(text, drawn2)
+                                      or (drawn is not None and j < i)):
+                    continue                     # pictures (CB14), accent bars, its own card, shapes inside
+                                                 # it, or a filled badge drawn on top of the shape on purpose
+                cut = _cut_any(ink, other, TEXT_X_TOL)
+                if cut:
+                    seen.add((i, j))
+                    hits.append((cut[0], cut[1], f"{kind} {_label(el2)}"))
+                    break
+        if hits:
+            cw, ch, _ = max(hits, key=lambda x: x[0] * x[1])
+            names = ", ".join(dict.fromkeys(n for *_, n in hits))
+            out.append({"code": "CB16", "page": page, "fill": None,
+                        "msg": f"{_label(el)} 글이 {names}와(과) 겹침(최대 {cw:.0f}×{ch:.0f}pt) — "
+                               "위치·상자 크기를 띄우거나 글을 줄이세요"})
+    return out
+
+
+def fit_tables(root) -> list[str]:
+    """CB16 fix: give each grown row the height its text needs, taken from rows with room, so the
+    table keeps its laid-out frame. When the frame is too small for every row, cell top/bottom
+    margins come down in 0.2 pt steps (not below CELL_MIN_MARGIN) until it fits. Returns a note per
+    table changed."""
+    notes = []
+    for gf in root.iter("{%s}graphicFrame" % NS["p"]):
+        if any(isinstance(a.tag, str) and etree.QName(a).localname == "Fallback" for a in gf.iterancestors()):
+            continue                             # the Choice copy is the one PowerPoint draws
+        tbl = gf.find(".//a:tbl", NS)
+        if tbl is None:
+            continue
+        have = [int(tr.get("h")) / PT for tr in tbl.findall("a:tr", NS)]
+        frame = sum(have)
+        need = _need_only(tbl)
+        if all(n <= h + 0.05 for h, n in zip(have, need)):
+            continue
+        note = ""
+        if sum(max(h, n) for h, n in zip(have, need)) > frame + 0.05 and sum(need) > frame:
+            cur = max((v for tc in tbl.iter("{%s}tc" % NS["a"]) for v in _cell_margins(tc)[2:]), default=3.6)
+            m = cur
+            while m > CELL_MIN_MARGIN + 1e-6 and sum(need) > frame:
+                m = max(CELL_MIN_MARGIN, round(m - 0.2, 2))
+                need = _need_only(tbl, m)
+            for tc in tbl.iter("{%s}tc" % NS["a"]):
+                pr = _q(tc, "a:tcPr")
+                if pr is None:
+                    pr = etree.SubElement(tc, "{%s}tcPr" % NS["a"])
+                for k in ("marT", "marB"):
+                    if _ins(pr, k, 3.6) > m + 1e-6:
+                        pr.set(k, str(int(round(m * PT))))
+            note = f", 칸 위아래 여백 {cur:g}→{m:g}pt"
+        short = sum(max(0.0, n - h) for h, n in zip(have, need))
+        room = [max(0.0, h - n) for h, n in zip(have, need)]
+        take = min(1.0, short / sum(room)) if sum(room) else 0.0
+        new = [n if n > h else h - r * take for h, n, r in zip(have, need, room)]
+        for tr, h in zip(tbl.findall("a:tr", NS), new):
+            tr.set("h", str(int(round(h * PT))))
+        ext = gf.find("p:xfrm/a:ext", NS)
+        if ext is not None:
+            ext.set("cy", str(sum(int(tr.get("h")) for tr in tbl.findall("a:tr", NS))))
+        left = sum(new) - frame
+        notes.append(f"표 {_label(gf)[:16]}… 행 높이를 글에 맞춤{note}"
+                     + (f" — 틀이 {left:.1f}pt 모자라 표가 그만큼 길어짐(아래 개체 확인)" if left > 0.05 else ""))
+    return notes
+
+
+# ---- CB17 수식 상하 여백 (2026-12-08 user): an equation pinned to the top of its box -----------------
+# svg_to_pptx sized each equation box from an estimate (taller than PowerPoint draws: 47.4 pt box,
+# 34.1 pt equation) and left it anchored at the top, so the equation touched the top of the white
+# frame and the spare height piled up underneath (2.1 pt vs 15.3 pt, 물리적리스크 산식 v4 p10).
+EQ_GAP_TOL = 2.5                # pt; or 8% of the frame height, whichever is larger
+
+
+def _math_ink_h(tb) -> float:
+    """Drawn height of a text body holding Office Math. Measured in PowerPoint 2026-12-08 (26 equations,
+    9.5–13.1 pt): plain 1.2 em, subscript 1.25 em, superscript 1.45 em, fraction ≈ 2.45 em (2.1–2.7),
+    sum/product with limits ≈ 2.9 em."""
+    h = 0.0
+    for p in tb.findall("a:p", NS):
+        size = max((int(r.get("sz")) / 100 for r in p.iter("{%s}rPr" % NS["a"]) if r.get("sz")), default=DEF_SIZE)
+        m = p.find("{%s}m" % A14_NS)
+        if m is None:
+            h += SINGLE * size if "".join(t.text or "" for t in p.iter("{%s}t" % NS["a"])).strip() else 0.0
+            continue
+        tags = {etree.QName(e).localname for e in m.iter(f"{{{M_NS}}}*")}
+        k = (2.9 if tags & {"nary", "limLow", "limUpp"} else 2.45 if tags & {"f", "eqArr", "m"}
+             else 1.45 if tags & {"sSup", "sSubSup", "sPre"} else 1.25 if "sSub" in tags else SINGLE)
+        h += k * size
+    return h
+
+
+def _equation_boxes(root):
+    """(sp, slide rect, frame rect, ink top, ink height) for each Office Math text box that is the only
+    text inside the smallest filled shape around it."""
+    items = list(_walk(_q(root, "p:cSld/p:spTree")))
+    for el, tag, r in items:
+        if tag != "sp" or el.find(".//{%s}m" % A14_NS) is None:
+            continue
+        tb = _q(el, "p:txBody")
+        hosts = [(el2, r2) for el2, tag2, r2 in items if el2 is not el and tag2 == "sp" and _visible(el2)
+                 and r2[0] - 0.5 <= r[0] and r2[1] - 0.5 <= r[1] and r2[0] + r2[2] + 0.5 >= r[0] + r[2]
+                 and r2[1] + r2[3] + 0.5 >= r[1] + r[3] and r2[3] < r[3] * 4]
+        if not hosts:
+            continue
+        host, hr = min(hosts, key=lambda h: h[1][2] * h[1][3])
+        others = [el2 for el2, tag2, r2 in items if el2 is not el and el2 is not host and tag2 == "sp"
+                  and "".join(t.text or "" for t in el2.iter("{%s}t" % NS["a"])).strip()
+                  and hr[0] - 0.5 <= r2[0] + r2[2] / 2 <= hr[0] + hr[2] + 0.5
+                  and hr[1] - 0.5 <= r2[1] + r2[3] / 2 <= hr[1] + hr[3] + 0.5]
+        if others or "".join(t.text or "" for t in host.iter("{%s}t" % NS["a"])).strip():
+            continue                             # the frame holds other text: equal gaps are not the rule
+        bp = _q(tb, "a:bodyPr")
+        t, b = _ins(bp, "tIns", 3.6), _ins(bp, "bIns", 3.6)
+        ink = _math_ink_h(tb)
+        anchor = (bp.get("anchor") if bp is not None else None) or "t"
+        inner = r[3] - t - b
+        top = {"ctr": r[1] + t + (inner - ink) / 2, "b": r[1] + r[3] - b - ink}.get(anchor, r[1] + t)
+        yield el, r, hr, top, ink
+
+
+def equation_gaps(root, page: int) -> list[dict]:
+    """CB17: an equation alone in its frame must sit with equal space above and below."""
+    out = []
+    for el, r, hr, top, ink in _equation_boxes(root):
+        gt, gb = top - hr[1], hr[1] + hr[3] - (top + ink)
+        if abs(gt - gb) > max(EQ_GAP_TOL, 0.08 * hr[3]):
+            out.append({"code": "CB17", "page": page, "fill": None,
+                        "msg": f"수식 {_label(el)[:18]} 위 여백 {gt:.1f}pt · 아래 {gb:.1f}pt(틀 높이 {hr[3]:.0f}pt) — "
+                               "수식 상자를 세로 가운데 정렬하고 틀 가운데에 두세요(--fix)"})
+    return out
+
+
+def center_equations(root) -> list[str]:
+    """CB17 fix: anchor each lone equation box at its vertical centre and centre the box in its frame
+    (the mc:Fallback copy moves with it)."""
+    notes = []
+    for el, r, hr, top, ink in list(_equation_boxes(root)):
+        gt, gb = top - hr[1], hr[1] + hr[3] - (top + ink)
+        if abs(gt - gb) <= 0.5:
+            continue
+        ac = next((a for a in el.iterancestors() if isinstance(a.tag, str)
+                   and etree.QName(a).localname == "AlternateContent"), None)
+        copies = list(ac.iter("{%s}sp" % NS["p"])) if ac is not None else [el]
+        ext = el.find("p:spPr/a:xfrm/a:ext", NS)
+        sy = r[3] / max(1e-6, int(ext.get("cy")) / PT)      # group scale, slide pt per local pt
+        h_new = min(max(r[3], ink + 1.0), hr[3])           # never taller than the frame
+        dy = (hr[1] + (hr[3] - h_new) / 2) - r[1]
+        for s in copies:
+            bp = s.find("p:txBody/a:bodyPr", NS)
+            if bp is not None:
+                bp.set("anchor", "ctr")
+            off, ex = s.find("p:spPr/a:xfrm/a:off", NS), s.find("p:spPr/a:xfrm/a:ext", NS)
+            off.set("y", str(int(round(int(off.get("y")) + dy / sy * PT))))
+            ex.set("cy", str(int(round(h_new / sy * PT))))
+        notes.append(f"수식 {_label(el)[:18]} 세로 가운데(위 {gt:.1f}·아래 {gb:.1f}pt → 같게)")
+    return notes
+
+
+def fit_tables_xml(xml: bytes) -> tuple[bytes, list[str]]:
+    """fit_tables and center_equations on one slide part; the bytes come back unchanged when nothing
+    needed fitting."""
+    root = etree.fromstring(xml)
+    notes = fit_tables(root) + center_equations(root)
+    return (etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True) if notes else xml), notes
+
+
+def fit_pptx(path: Path, report: bool = True) -> tuple[list[str], list[dict]]:
+    """Export step: fit_tables on every slide of a freshly written deck, in place, then the CB16
+    findings still left (layout problems the row fit cannot solve). Used by svg_to_pptx and
+    office_equations so a grown table never reaches the deck."""
+    import os
+    import tempfile
+    log: list[str] = []
+    with zipfile.ZipFile(path) as z:
+        parts = {i.filename: z.read(i.filename) for i in z.infolist()}
+        infos = z.infolist()
+    for name in sorted(parts):
+        if re.match(r"ppt/slides/slide\d+\.xml$", name) and (b"<a:tbl" in parts[name] or b"a14:m" in parts[name]):
+            parts[name], notes = fit_tables_xml(parts[name])
+            log += [f"{posixpath.basename(name)}: {n}" for n in notes]
+    if log:
+        fd, tmp = tempfile.mkstemp(suffix=".pptx", dir=str(path.parent))
+        os.close(fd)
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zo:
+            for info in infos:
+                zo.writestr(info, parts[info.filename])
+        os.replace(tmp, path)
+    left = [f for f in check(path) if f["code"] in ("CB16", "CB17")] if report else []
+    return log, left
+
+
+def _need_only(tbl, margin: float | None = None) -> list[float]:
+    """Height each row's text needs (no laid-out floor), with top/bottom margins capped at `margin`."""
+    rows = tbl.findall("a:tr", NS)
+    saved = [tr.get("h") for tr in rows]
+    for tr in rows:
+        tr.set("h", "0")
+    try:
+        return [n for _, n in _row_needs(tbl, margin)]
+    finally:
+        for tr, h in zip(rows, saved):
+            tr.set("h", h)
 
 
 def check(path: Path, pages: str | None = None) -> list[dict]:
@@ -534,21 +1249,32 @@ def check(path: Path, pages: str | None = None) -> list[dict]:
         if i not in keep:
             continue
         name = "ppt/" + t.lstrip("/").replace("ppt/", "", 1) if not t.startswith("ppt/") else t
-        out.extend(check_slide(etree.fromstring(z.read(name)), sw, sh, i))
+        root = etree.fromstring(z.read(name))
+        out.extend(check_slide(root, sw, sh, i))
+        out.extend(heading_in_body(root, sw, sh, i))
+        out.extend(overlap_check(root, sw, sh, i))
+        out.extend(equation_gaps(root, i))
+        for f in hidden_text(root, z, name):
+            f["page"] = i
+            out.append(f)
     return out
 
 
 # 2026-12-07 user: table-row whitespace (CB09) and mixed table alignment (CB11) kept coming back as
 # warnings, so they block like CB08/CB12.
-LEVEL = {"CB08": "ERROR", "CB09": "ERROR", "CB10": "WARN", "CB11": "ERROR", "CB12": "ERROR"}
+LEVEL = {"CB08": "ERROR", "CB09": "ERROR", "CB10": "WARN", "CB11": "ERROR", "CB12": "ERROR", "CB14": "ERROR",
+         "CB15": "ERROR",  # 2026-12-07 user: 제목과 본문을 한 도형에 넣어 가운데로 몰림
+         "CB16": "ERROR",  # 2026-12-08 user: 내용이 많아지면 표·글이 늘어나 아래 개체와 겹침
+         "CB17": "ERROR"}  # 2026-12-08 user: 수식이 틀 위에 붙고 아래만 빔
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="CB08–CB11 text fill check on a finished PPTX")
+    ap = argparse.ArgumentParser(description="CB08–CB17 text fill, hidden-text, overflow/overlap and equation-gap check on a finished PPTX")
     ap.add_argument("pptx", type=Path)
     ap.add_argument("--pages", help="e.g. 3,5-9")
     ap.add_argument("--json", type=Path)
     ap.add_argument("--strict", action="store_true", help="exit 1 when an ERROR code is left")
+    ap.add_argument("--codes", help="only these codes, e.g. CB14 or CB08,CB14 (check, --fix and --strict)")
     ap.add_argument("--fix", type=Path, metavar="OUT.pptx",
                     help="write a copy with CB08 rows re-typed (size step, line spacing ≤150%%, no new wraps), then re-check it")
     args = ap.parse_args(argv)
@@ -557,19 +1283,20 @@ def main(argv=None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
         except (AttributeError, OSError, ValueError):
             pass
+    codes = {c.strip().upper() for c in args.codes.split(",")} if args.codes else None
     if args.fix:
-        for line in fix(args.pptx, args.fix, args.pages):
+        for line in fix(args.pptx, args.fix, args.pages, codes):
             print(f"[FIX] {line}")
         args.pptx = args.fix
-    found = check(args.pptx, args.pages)
+    found = [f for f in check(args.pptx, args.pages) if codes is None or f["code"] in codes]
     for f in found:
         print(f"[{LEVEL[f['code']]}] {f['code']} p{f['page']}: {f['msg']}")
-    counts = {c: sum(f["code"] == c for f in found) for c in LEVEL}
+    counts = {c: sum(f["code"] == c for f in found) for c in LEVEL if codes is None or c in codes}
     print(f"[pptx_fill] {args.pptx.name}: " + " · ".join(f"{c} {n}" for c, n in counts.items()))
     if args.json:
         public = [{k: v for k, v in f.items() if not k.startswith("_")} for f in found]
         args.json.write_text(json.dumps(public, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return 1 if args.strict and any(counts[c] for c, lv in LEVEL.items() if lv == "ERROR") else 0
+    return 1 if args.strict and any(n for c, n in counts.items() if LEVEL[c] == "ERROR") else 0
 
 
 if __name__ == "__main__":

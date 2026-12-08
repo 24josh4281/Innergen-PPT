@@ -56,6 +56,13 @@ Finds recurring spacing defects in authored SVG pages, before PPTX export:
        edges differ by 0.6–6 px. Larger offsets are deliberate; a box larger by
        the same amount above and below (same centre) is an emphasis box. Snap the
        edges to one y; `data-balance-exempt="<reason>"` on a rect opts it out.
+  CB15 제목·본문 한 개체 (ERROR, 2026-12-07 user) — a card (≥ 80 px high) whose
+       heading line and body lines are one text object, or whose separate heading
+       is centred together with the body so it floats down from the card top.
+       With little data the block is squeezed into the middle with wide bands
+       above and below. `--fix` makes the heading its own shape fixed at the top
+       (same fill, data-pptx-text-shape) and spreads the body over the rest of
+       the card by line spacing; a floating heading is lifted to the top.
 
 Gaps are measured on visible glyph bounds, not on text-box bounds: a line's
 ink spans baseline - 0.78em to baseline + 0.12em for Hangul (0.72em / 0.02em
@@ -366,6 +373,10 @@ def _split_header(top: float, content: list[Item]) -> tuple[float, list[Item]]:
     if (rest and any(it.is_text for it in band) and all(it.layer == "layout" or it.anchor == "top" for it in band)
             and min(it.y0 for it in rest) >= y1):
         return y1, rest
+    # A card heading (one bold/accent line over two or more body lines) stays at the top
+    # and only the body is centred / spread below it (CB15, 2026-12-07 user).
+    if rest and len(band) == 1 and min(it.y0 for it in rest) >= y1 and _heading_item(band[0], rest):
+        return y1, rest
     return top, content
 
 
@@ -394,9 +405,11 @@ def _balance(c: Item, zone: tuple[float, float], content: list[Item], page: str)
                    round(gap_top, 1), round(gap_bottom, 1), round(imbalance / 2, 2), items=content)
 
 
-def _card_zones(c: Item, items: list[Item]) -> list[tuple[tuple[float, float], list[Item]]]:
-    """Text zones of a card for the tidy pass: the body under a header band, or the
-    zone below a single heading rule. Cards with list separators keep one zone."""
+def _card_zones(c: Item, items: list[Item],
+                keep_heading: bool = False) -> list[tuple[tuple[float, float], list[Item]]]:
+    """Text zones of a card for the tidy pass: the body under a header band, the
+    zone below a single heading rule, or the body below a heading line (unless
+    `keep_heading`). Cards with list separators keep one zone."""
     inside = [it for it in items if it is not c and it.inside(c)]
     top, bottom = c.y0, c.y1
     content, cuts = [], []
@@ -418,6 +431,10 @@ def _card_zones(c: Item, items: list[Item]) -> list[tuple[tuple[float, float], l
         return [((cuts[0], bottom), lower)] if lower else []
     if cuts:
         return []
+    if content and not keep_heading:
+        head_bottom, rest = _split_header(top, content)
+        if head_bottom != top and rest:
+            return [((head_bottom, bottom), rest)]
     return [((top, bottom), content)] if content else []
 
 
@@ -1082,6 +1099,214 @@ def analyse_edges(items: list[Item], cw: float, ch: float, page: str) -> list[Fi
     return out
 
 
+# ---- CB15 제목·본문 한 개체 (2026-12-07 user) ---------------------------------
+# "도형 하나에 제목과 본문을 모두 넣어 가운데 찌부러지는 일 없게": a card whose heading
+# and body list share one text object (or are centred together as one group) leaves
+# equal bands above the heading and below the list when the list is short. The
+# heading belongs to its own shape fixed at the top; the body is its own shape whose
+# line spacing fills the rest.
+TEXT_SHAPE_ATTR = "data-pptx-text-shape"
+HEAD_BOX_MIN_H = 80.0                    # cards lower than this are tiles/labels, not heading cards
+HEAD_MAX_CHARS = 32                      # a heading is one short line
+HEAD_PAD_MIN, HEAD_PAD_MAX = 8.0, 16.0   # heading top padding: the card's left inset, clamped
+
+
+def _attr(node, key: str) -> Optional[str]:
+    v = node.get(key)
+    if v is None:
+        m = re.search(rf"(?:^|;)\s*{key}\s*:\s*([^;]+)", node.get("style") or "")
+        v = m.group(1).strip() if m else None
+    return v
+
+
+def _is_bold(w: Optional[str]) -> bool:
+    w = (w or "").strip().lower()
+    return w in ("bold", "bolder") or (w.isdigit() and int(w) >= 600)
+
+
+def _styled_lines(el) -> list[dict]:
+    """Visual lines of a <text>: text, all-bold, fills and largest size (inline runs fold in)."""
+    def style(node, st):
+        return {"w": _attr(node, "font-weight") or st["w"],
+                "fill": (_attr(node, "fill") or st["fill"]).upper(),
+                "size": _f(_attr(node, "font-size"), st["size"])}
+
+    base = style(el, {"w": "400", "fill": "#000000", "size": 16.0})
+    lines: list[list] = [[]]
+
+    def add(text, st):
+        if text and text.strip():
+            lines[-1].append((text, st))
+
+    def walk(node, st):
+        st = style(node, st)
+        add(node.text, st)
+        for ch in node:
+            if _tag(ch) == "tspan":
+                walk(ch, st)
+            add(ch.tail, st)
+
+    add(el.text, base)
+    for ts in el:
+        if _tag(ts) != "tspan":
+            continue
+        if _is_line_tspan(ts) and lines[-1]:
+            lines.append([])
+        walk(ts, base)
+        add(ts.tail, base)
+    return [{"text": "".join(t for t, _ in runs).strip(),
+             "bold": all(_is_bold(s["w"]) for _, s in runs),
+             "fill": {s["fill"] for _, s in runs},
+             "size": max(s["size"] for _, s in runs)} for runs in lines if runs]
+
+
+def _heading_over(head: dict, body: list[dict]) -> bool:
+    """`head` reads as the heading of `body`: short, not a bullet or a KPI number,
+    and set apart by weight, colour or size."""
+    t = head["text"]
+    if not t or t[0] in BULLET_CHARS or len(t) > HEAD_MAX_CHARS or len(body) < 2:
+        return False
+    letters = sum(ch.isalpha() for ch in t)
+    if letters < 2 or sum(ch.isdigit() for ch in t) > letters:
+        return False                         # a KPI value over its label stays centred
+    body_fills = set().union(*(b["fill"] for b in body))
+    bold = head["bold"] and not all(b["bold"] for b in body)
+    accent = head["fill"].isdisjoint(body_fills) and head["fill"] != {"#000000"}
+    bigger = head["size"] > max(b["size"] for b in body) + 0.5
+    return bold or accent or bigger
+
+
+def _heading_item(head: Item, rest: list[Item]) -> bool:
+    """A one-line text above two or more body lines that reads as their heading."""
+    if not head.is_text or _n_lines(head.el) != 1:
+        return False
+    lines = _styled_lines(head.el)
+    body = [ln for it in rest if it.is_text for ln in _styled_lines(it.el)]
+    return len(lines) == 1 and _heading_over(lines[0], body)
+
+
+def _head_pad(text_x: float, box_x: float) -> float:
+    return max(HEAD_PAD_MIN, min(HEAD_PAD_MAX, text_x - box_x))
+
+
+def _center_lines(el, z0: float, z1: float) -> None:
+    """Put a canonical <text> (direct line tspans with dy) in the vertical middle of z0..z1."""
+    item = _text_item(el, {"font-size": el.get("font-size")})
+    if item is not None:
+        el.set("y", f"{_f(el.get('y')) + (z0 + z1) / 2 - (item.y0 + item.y1) / 2:.2f}")
+
+
+def _split_heading(el, it: Item, host: Item, group, parents: dict) -> bool:
+    """CB15 fix for one text object: the heading line becomes its own text (and its own
+    shape when the card is a data-pptx-text-shape group) at the top; the body keeps the
+    rest of the card and is spread over it."""
+    if not _plain_text(el) or host.kind != "rect" or host.el.get("transform"):
+        return False
+    lines = _canon(el)
+    if len(lines) < 3:
+        return False
+    head_ts = lines[0][0]
+    size_h = _styled_lines(el)[0]["size"]
+    pad = _head_pad(_f(el.get("x")), host.x0)
+    band = 2 * pad + (HANGUL_ASCENT + HANGUL_DESCENT) * size_h
+    heading = ET.Element(el.tag, {k: v for k, v in el.attrib.items() if k not in ("y", "data-balance-exempt")})
+    heading.set("y", f"{host.y0 + pad + HANGUL_ASCENT * size_h:.2f}")
+    el.remove(head_ts)
+    head_ts.attrib.pop("dy", None)
+    heading.append(head_ts)
+    first = lines[1][0]
+    first.attrib.pop("dy", None)
+    z0 = host.y0 + band
+    if group is not None:
+        holder = parents.get(id(group))
+        if holder is None:
+            return False
+        head_box = copy.deepcopy(host.el)
+        head_box.set("height", f"{band:.2f}")
+        head_group = ET.Element(group.tag, dict(group.attrib))
+        head_group.set(TEXT_SHAPE_ATTR, "ctr")
+        head_group.extend([head_box, heading])
+        holder.insert(list(holder).index(group), head_group)
+        host.el.set("y", f"{z0:.2f}")
+        host.el.set("height", f"{host.y1 - z0:.2f}")
+        group.set(TEXT_SHAPE_ATTR, "ctr")
+    else:
+        holder = parents.get(id(el))
+        if holder is None:
+            return False
+        holder.insert(list(holder).index(el), heading)
+    _center_lines(el, z0, host.y1)
+    body = _text_item(el, {"font-size": el.get("font-size")})
+    if body is not None:
+        spread_zone((z0, host.y1), [body])  # widen the line spacing to fill the body shape
+    return True
+
+
+def analyse_heading_body(root, items: list[Item], cw: float, ch: float, page: str,
+                         fix: bool = False) -> tuple[list[Finding], bool]:
+    """CB15 제목·본문 한 개체 — (A) one text object holds a card heading and its body
+    lines; (B) a separate heading is centred together with its body, so it floats down
+    from the card top. `fix` splits (A) into a heading shape + body shape and lifts (B)."""
+    out: list[Finding] = []
+    changed = False
+    parents = {id(k): p for p in root.iter() for k in p}
+    boxes = _containers(items, cw, ch)
+    for it in [i for i in items if i.is_text and i.table is None]:
+        el = it.el
+        if el.get("data-balance-exempt"):
+            continue
+        lines = _styled_lines(el)
+        if len(lines) < 3 or not _heading_over(lines[0], lines[1:]):
+            continue
+        g = parents.get(id(el))
+        group = g if g is not None and _tag(g) == "g" and g.get(TEXT_SHAPE_ATTR) is not None else None
+        if group is not None:
+            host = next((b for b in items if b.kind == "rect" and parents.get(id(b.el)) is group), None)
+        else:
+            under = [b for b in boxes if it.inside(b)]
+            host = min(under, key=lambda b: b.w * b.h) if under else None
+        if host is None or host.h < HEAD_BOX_MIN_H or host.el.get("data-balance-exempt"):
+            continue
+        if (el.get("text-anchor") or "start") == "middle" and it.h >= BOX_FILL_MIN * host.h:
+            continue                         # a centred summary tile that its text already fills
+        done = bool(fix and _split_heading(el, it, host, group, parents))
+        changed = changed or done
+        what = f"제목 '{lines[0]['text'][:14]}'과 본문 {len(lines) - 1}줄이 한 개체"
+        out.append(Finding("CB15", page, (round(host.x0, 1), round(host.y0, 1), round(host.w, 1), round(host.h, 1)),
+                           round(it.y0 - host.y0, 1), round(host.y1 - it.y1, 1), fixed=done,
+                           note=what + (" — 제목 도형(위)과 본문 도형(줄간격으로 채움)으로 나눔" if done else
+                                        " — 데이터가 적으면 위아래가 비고 가운데로 몰립니다. 제목은 위에 고정한 "
+                                        "별도 도형, 본문은 별도 도형으로 나누고 줄간격으로 채우세요")))
+        if done:
+            parents = {id(k): p for p in root.iter() for k in p}
+    if changed:
+        items, _ = collect(root)
+        boxes = _containers(items, cw, ch)
+    for c in boxes:
+        if c.h < HEAD_BOX_MIN_H:
+            continue
+        for (z0, z1), content in _card_zones(c, items, keep_heading=True):
+            texts = sorted((t for t in content if t.is_text and t.table is None), key=lambda t: t.y0)
+            if len(texts) < 2 or any(t.el.get("data-balance-exempt") for t in texts):
+                continue
+            head, rest = texts[0], texts[1:]
+            if any(t.y0 < head.y1 - 0.5 for t in rest) or not _heading_item(head, rest):
+                continue
+            pad = _head_pad(head.x0, c.x0)
+            gap_top = head.y0 - z0
+            gap_bottom = z1 - max(t.y1 for t in content)
+            if gap_top <= max(2 * pad, 24.0) or gap_top < 0.5 * gap_bottom:
+                continue
+            done = bool(fix and _can_shift([head], False) and shift([head], z0 + pad - head.y0))
+            changed = changed or done
+            out.append(Finding("CB15", page, (round(c.x0, 1), round(z0, 1), round(c.w, 1), round(z1 - z0, 1)),
+                               round(gap_top, 1), round(gap_bottom, 1), fixed=done,
+                               note=f"제목 '{_line_text(head.el)[:14]}'이 상자 위에서 {gap_top:.0f}px 내려와 본문과 함께 "
+                                    + ("가운데에 몰림 — 제목을 위로 올림(본문은 CB01·CB05가 채움)" if done else
+                                       "가운데에 몰림 — 제목은 상자 위에 고정하고 본문만 줄간격으로 채우세요")))
+    return out, changed
+
+
 def _footer_floor(items: list[Item], cw: float, ch: float, below: float = 0.0) -> float:
     """Footer line: a rule whose id names the footer, else a wide low rule under `below`."""
     rules = [it for it in items if it.kind in ("line", "rect") and it.h < 2.5 and it.w >= cw * 0.5]
@@ -1242,6 +1467,11 @@ def check_file(path: Path, fix: bool, template: bool = False) -> list[Finding]:
         if not root.get("data-balance-exempt"):
             findings.extend(analyse_edges(items, cw, ch, path.name))
     changed = False
+    if not template and not any(r in role.lower() for r in NO_BODY_ROLES):
+        found, changed = analyse_heading_body(root, items, cw, ch, path.name, fix)
+        findings.extend(found)
+        if changed:
+            items, _ = collect(root)
     if not template:
         # Row bands count here: a wide one-line box (Q1–Q8 rows) can still wrap too early.
         boxes = [it.el for it in items if it.kind == "rect" and it.fill not in ("NONE", "TRANSPARENT")
@@ -1286,6 +1516,22 @@ def check_file(path: Path, fix: bool, template: bool = False) -> list[Finding]:
     return findings
 
 
+def split_headings(path: Path) -> list[Finding]:
+    """CB15 only: split heading + body cards in one page and leave every other spacing alone
+    (a builder's post-step; the full --fix can disturb dense table/diagram pages)."""
+    tree = ET.parse(str(path))
+    root = tree.getroot()
+    vb = [float(v) for v in (root.get("viewBox") or "0 0 1280 720").split()]
+    role = (root.get("data-pptx-page-role") or "") + " " + (root.get("data-pptx-layout") or "") + " " + path.stem
+    if any(r in role.lower() for r in NO_BODY_ROLES) or "toc" in role.lower():
+        return []
+    items, _ = collect(root)
+    found, changed = analyse_heading_body(root, items, vb[2], vb[3], path.name, True)
+    if changed:
+        tree.write(str(path), encoding="utf-8", xml_declaration=False)
+    return found
+
+
 def resolve(target: Path) -> list[Path]:
     if target.is_file():
         return [target]
@@ -1300,6 +1546,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--template", action="store_true",
                     help="template authoring: with --fix, also move layout-layer content and slot bounds")
     ap.add_argument("--json", type=Path, help="write the findings as JSON")
+    ap.add_argument("--only-cb15", action="store_true",
+                    help="only split heading + body cards (CB15) into a heading shape and a body shape; "
+                         "no other spacing change (safe builder post-step)")
     args = ap.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -1310,6 +1559,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not files:
         print(f"[content_balance] no SVG found under {args.target}")
         return 1
+    if args.only_cb15:
+        found = [f for p in files for f in split_headings(p)]
+        for f in found:
+            print(f"[{'FIXED' if f.fixed else 'WARN'}] CB15 {f.page}: {f.note}")
+        print(f"[content_balance] {len(files)} pages · CB15 {len(found)} · split {sum(f.fixed for f in found)}")
+        return 0
     all_f: list[Finding] = []
     exempt: list[str] = []
     for p in files:
@@ -1328,7 +1583,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"[content_balance] {len(files)} pages · CB01 {sum(f.code == 'CB01' for f in all_f)} · "
           f"CB02 {sum(f.code == 'CB02' for f in all_f)} · CB03 {sum(f.code == 'CB03' for f in all_f)} · "
           f"CB04 {sum(f.code == 'CB04' for f in all_f)} · "
-          + "".join(f"{c} {sum(f.code == c for f in all_f)} · " for c in ("CB08", "CB09", "CB10", "CB11", "CB12", "CB13")) +
+          + "".join(f"{c} {sum(f.code == c for f in all_f)} · " for c in ("CB08", "CB09", "CB10", "CB11", "CB12", "CB13", "CB15")) +
           f"fixed {len(all_f) - open_n} · open {open_n} · exempt {len(exempt)}")
     if args.json:
         args.json.write_text(json.dumps([{k: v for k, v in f.__dict__.items() if k != "items"} for f in all_f],
