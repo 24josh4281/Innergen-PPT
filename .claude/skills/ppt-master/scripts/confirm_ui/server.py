@@ -1337,12 +1337,53 @@ def build_parser() -> argparse.ArgumentParser:
         help='Server idle timeout in seconds (default: 900; 0 = disabled)',
     )
     parser.add_argument(
+        '--reopen', action='store_true',
+        help='Open the page again even though this project already has a final '
+             'confirmed result.json. Only when the user asks to see the page again '
+             'or the project folder is reused for a different deck; revisions and '
+             'rebuilds of a confirmed deck reuse result.json instead.',
+    )
+    parser.add_argument(
         '--shutdown', action='store_true',
         help='Stop a confirm server left running for this project, then exit '
              '(idempotent). Run at the end of Step 4 so the page never lingers '
              'on the shared port before live preview starts.',
     )
     return parser
+
+
+def _already_confirmed(project_path: Path) -> Optional[dict]:
+    """Return the final confirmed result.json of this project, or None.
+
+    User decision 2026-12-08: a deck is confirmed once. Revisions, rebuilds
+    and re-exports of a confirmed deck reuse that result instead of opening
+    the page again (one project had it reopened 8 times in a day).
+    """
+    result_file = project_path / CONFIRM_DIR_NAME / RESULT_NAME
+    if not result_file.exists():
+        return None
+    try:
+        result = _read_json_object(result_file)
+    except (OSError, ValueError):
+        return None
+    if result.get('status') != 'confirmed' or _stage_key(result.get('stage')) not in {None, 'final'}:
+        return None
+    return result
+
+
+def _report_reused_confirmation(project_path: Path, result: dict) -> int:
+    logger.info(
+        'already confirmed at %s (%s) — not opening the page again. Reuse %s; '
+        'apply revision requests from chat directly. Pass --reopen only when '
+        'the user asks to see the confirmation page again.',
+        result.get('confirmed_at', '?'),
+        result.get('confirm_trigger', 'manual'),
+        project_path / CONFIRM_DIR_NAME / RESULT_NAME,
+    )
+    print(json.dumps({'status': 'confirmed', 'reused': True,
+                      'result': str(project_path / CONFIRM_DIR_NAME / RESULT_NAME)},
+                     ensure_ascii=False))
+    return 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1377,6 +1418,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.wait_only:
         lock_file = project_path / LOCK_FILE_NAME
         if not _live_lock(lock_file):
+            confirmed = None if args.reopen else _already_confirmed(project_path)
+            if confirmed and wait_stage == 'final' and not args.wait_intake:
+                return _report_reused_confirmation(project_path, confirmed)
             if not (project_path / CONFIRM_DIR_NAME / RECOMMENDATIONS_NAME).exists():
                 logger.error(
                     '%s not found — cannot recover confirm UI before wait-only',
@@ -1408,6 +1452,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.wait_timeout,
             wait_stage,
         )
+
+    # Checked before the outline so a revision never re-validates or reopens it.
+    # The foreground child of --daemon is exempt (it is only spawned after this check).
+    if args.daemon and not args.reopen:
+        confirmed = _already_confirmed(project_path)
+        if confirmed:
+            return _report_reused_confirmation(project_path, confirmed)
 
     rec_file = project_path / CONFIRM_DIR_NAME / RECOMMENDATIONS_NAME
     if not rec_file.exists():
