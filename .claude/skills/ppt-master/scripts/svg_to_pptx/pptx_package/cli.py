@@ -931,6 +931,21 @@ Recorded narration:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    # CB16 (2026-12-08 user): PowerPoint grows a table row to fit its text, so a table laid out a
+    # few points short runs into the shape below it. Fit rows inside the laid-out frame now, then
+    # report any table or text that still overlaps (pptx_fill_check.py --codes CB16 re-checks it).
+    if success and native_path.is_file():
+        try:
+            import pptx_fill_check
+            fitted, left = pptx_fill_check.fit_pptx(native_path)
+        except Exception as exc:  # the check must never block an export
+            print(f"  [warn] CB16 table fit skipped: {exc}", file=sys.stderr)
+        else:
+            for note in fitted:
+                print(f"  [CB16 fix] {note}")
+            for f in left:
+                print(f"  [ERROR] CB16 p{f['page']}: {f['msg']}", file=sys.stderr)
+
     # Archive svg_output/ once per default-flow export. This preserves the
     # authored SVG sources under backup/<ts>/svg_output/ for inspection and
     # deterministic re-export.

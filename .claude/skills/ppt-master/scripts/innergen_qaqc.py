@@ -991,6 +991,9 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                   "CB08": "ERROR", "CB09": "ERROR", "CB10": "WARN", "CB11": "ERROR",
                   "CB12": "ERROR",  # 2026-12-04 사용자: 같은 개체는 같은 글자 크기
                   "CB13": "ERROR",  # 2026-10-21~11-27 사용자 4회: 개체끼리 윗선·아랫선이 안 맞음
+                  "CB15": "ERROR",  # 2026-12-07 사용자: 제목·본문을 한 도형에 넣어 가운데로 몰림 → 제목 도형 + 본문 도형
+                  "CB16": "ERROR",  # 2026-12-08 사용자: 내용이 많아지면 표·글이 늘어나 아래 개체와 겹침(PPTX)
+                  "CB17": "ERROR",  # 2026-12-08 사용자: 수식이 틀 위에 붙고 아래만 빔(PPTX)
                   **lb.get("levels", {})}
         try:
             import content_balance_check as cb
@@ -1015,6 +1018,26 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                     continue
                 msg = f.note or f"상자 {f.box}: 위 여백 {f.gap_top:g}px · 아래 여백 {f.gap_bottom:g}px — 내용 묶음을 상자 세로 가운데로"
                 rep.add(level, f.code, p.index, msg)
+
+        # CB16 (2026-12-08 사용자): 내용이 많아지면 PowerPoint가 표 행을 글 높이만큼 늘려 아래 개체와
+        # 겹친다 — SVG에서는 안 보이므로 프로젝트의 최신 내보내기 PPTX를 잰다. SVG보다 오래된 PPTX는
+        # 건너뛰고(다시 내보낸 뒤 실행), 내보내기와 수식 삽입은 행 높이를 틀 안에서 자동으로 맞춘다.
+        decks = [d for d in (project / "exports").glob("*.pptx") if not d.name.startswith(("_", "~$"))] \
+            if (project / "exports").is_dir() else []
+        if decks and levels.get("CB16", "ERROR") != "OFF":
+            deck = max(decks, key=lambda d: d.stat().st_mtime)
+            newest_svg = max((p.path.stat().st_mtime for p in pages), default=0.0)
+            if deck.stat().st_mtime + 1 < newest_svg:
+                rep.add("WARN", "CB16", 0, f"{deck.name}이 SVG보다 오래되어 넘침·겹침·수식 여백(CB16·CB17) 검사를 건너뜀 — 내보낸 뒤 다시 실행")
+            else:
+                try:
+                    import pptx_fill_check
+                    found = [f for f in pptx_fill_check.check(deck) if f["code"] in ("CB16", "CB17")]
+                except Exception as exc:  # noqa: BLE001
+                    rep.add("WARN", "CB16", 0, f"PPTX 넘침·겹침 검사 실패({deck.name}): {exc}")
+                else:
+                    for f in found:
+                        rep.add(levels.get(f["code"], "ERROR"), f["code"], f["page"], f"[{deck.name}] {f['msg']}")
 
     # ---- M: editable equations (v30). Formulas must be data-pptx-equation
     # carriers so they export as native OMML; reduction decks are strict.
