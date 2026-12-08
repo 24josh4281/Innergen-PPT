@@ -260,7 +260,10 @@ python3 scripts/confirm_ui/server.py <project_path> --daemon --port 5051
 python3 scripts/confirm_ui/server.py <project_path> --no-browser
 python3 scripts/confirm_ui/server.py <project_path> --timeout 0   # disable idle auto-shutdown
 python3 scripts/confirm_ui/server.py <project_path> --shutdown    # Step 4 cleanup (idempotent)
+python3 scripts/confirm_ui/server.py <project_path> --daemon --wait --reopen  # show a confirmed deck's page again (user asked)
 ```
+
+- **Once per deck (2026-12-08).** When `confirm_ui/result.json` already holds `status: "confirmed"` (final stage), `--daemon` and `--wait-only` (server not running) do not open the page: they log `already confirmed …`, print `{"status": "confirmed", "reused": true, "result": …}` and exit 0. Revisions read that result and never rewrite `recommendations.json`. `--reopen` bypasses this only for an explicit user request or a folder reused for a different deck. Intermediate `stage1/stage2-confirmed` results do not count.
 
 - Binds `127.0.0.1:5050` by default — or the next free port if another project already holds it (the launch log prints the actual URL) — and auto-opens the browser (suppress with `--no-browser`). `--port <other>` forces a specific port.
 - In `--daemon` mode the launcher starts the child server with browser opening suppressed, waits for `GET /api/health` to prove the server is accepting requests, then opens the printed `http://127.0.0.1:<port>` URL. If health never becomes reachable, the command fails before presenting a dead page.

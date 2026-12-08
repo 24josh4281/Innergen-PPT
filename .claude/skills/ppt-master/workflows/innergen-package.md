@@ -53,6 +53,14 @@ exists and before any SVG page is drawn. The agent (Claude, Codex or Gemini)
 writes the outline; the page only displays it, collects edits and files, and
 records the choices. It never generates or rewrites content by itself.
 
+Once `<deck>/confirm_ui/result.json` says `status: "confirmed"`, the deck is
+confirmed for good (user decision 2026-12-08). Revisions, rebuilds, page-count
+changes and re-exports skip steps 1–3: do not rewrite `recommendations.json` and
+do not launch the page; apply the chat request directly. `server.py --daemon`
+and `--wait-only` refuse to reopen and print `"reused": true`. Pass `--reopen`
+only when the user asks to see the page again or the folder now holds a
+different deck.
+
 1. Read the supplied sources far enough to draft the full outline. Show the page
    within about 3 minutes of the request; deeper reading continues after
    confirmation.
