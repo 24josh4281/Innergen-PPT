@@ -985,6 +985,9 @@ def _balanced_cell_lines(text: str, size_pt: float, width_pt: float, max_lines: 
 
 _CONTINUES = ("·", "ㆍ", ",", "(", "→", "+", "/", "및", "와", "과")
 _WRAPPED_LINE = 0.70            # a paragraph this full of the cell width was a wrapped line
+# A paragraph that opens with a note mark, an arrow or a short "label:" starts a new item
+# ("상승: 2개 기업(…)", "※ 참고로 …", "→ 국내 상위 …"); never fold it into the line above.
+_NEW_ITEM = re.compile(r"^(?:[※→▶•\-]|[^\s:：]{1,8}\s?[:：]\s)")
 
 
 def _join_wrapped_paragraphs(paragraphs: list[Any], size_pt: float, width_pt: float) -> list[Any]:
@@ -1017,7 +1020,7 @@ def _join_wrapped_paragraphs(paragraphs: list[Any], size_pt: float, width_pt: fl
         f_prev, f_cur = fmt(prev), fmt(p)
         prev_t, cur_t = text_of(prev).rstrip(), text_of(p).strip()
         if (f_prev is None or f_prev != f_cur or not prev_t or not cur_t or prev.align != p.align
-                or width(prev_t, f_prev) < _WRAPPED_LINE * width_pt):
+                or width(prev_t, f_prev) < _WRAPPED_LINE * width_pt or _NEW_ITEM.match(cur_t)):
             out.append(p)
             continue
         if width(cur_t, f_cur) < _CELL_ORPHAN_RATIO * width_pt or prev_t.endswith(_CONTINUES):
