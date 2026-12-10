@@ -581,6 +581,65 @@ def _rect_grid_tables(page: Page, cfg: dict) -> list[str]:
         n_cells = sum(len(r) for r in stack)
         if filled >= 0.6 * n_cells:
             found.append(f"도형 칸 표 {len(stack)}행×{len(ch)}열 @({ch[0][0]:g},{ch[0][1]:g})")
+    if cfg.get("card_columns", True):
+        found.extend(_card_column_tables(page, cfg, native, texts, gap))
+    return found
+
+
+def _card_column_tables(page: Page, cfg: dict, native: set[int], texts: list, gap: float) -> list[str]:
+    """Tables laid out as separate shapes with gutters (2026-12-10 user: "표 형식으로 나타는 사항이 다 개별
+    개체로 되어 있어서 문제. 그래서 다 표로 들어가야함"):
+
+    - column cards: 2+ header strips side by side, each with a body panel of its width right below it
+      (heading row + text row = a table with one column per card);
+    - bands: 3+ text cells touching side by side in one row (label | text | note = a one-row table).
+    """
+    boxes = []                                   # (x0, y0, x1, y1, group id) of rects that hold text
+    for g in page.root.iter():
+        if _local(g.tag) != "g" or id(g) in native or g.get("transform"):
+            continue
+        for r in g:
+            if _local(r.tag) != "rect" or r.get("transform"):
+                continue
+            x, y, w, h = (_num(r.get(k), 0.0) for k in ("x", "y", "width", "height"))
+            fill = (r.get("fill") or "").lower()
+            if w < 20 or h < 12 or fill in ("", "none", "transparent"):
+                continue
+            if any(x <= tx <= x + w and y <= ty <= y + h for tx, ty in texts):
+                boxes.append((x, y, x + w, y + h, g.get("id") or "(id 없음)"))
+    found = []
+    pairs = []
+    for hd in boxes:
+        hh = hd[3] - hd[1]
+        if hh > 60:
+            continue
+        for bd in boxes:
+            if bd is hd or abs(bd[0] - hd[0]) > 2 or abs(bd[2] - hd[2]) > 2:
+                continue
+            if -1 <= bd[1] - hd[3] <= max(6.0, gap) and (bd[3] - bd[1]) >= 1.5 * hh:
+                pairs.append((hd, bd))
+                break
+    rows: dict[tuple[int, int], list] = {}
+    for hd, bd in pairs:
+        rows.setdefault((round(hd[1] / 3), round((hd[3] - hd[1]) / 3)), []).append((hd, bd))
+    for row in rows.values():
+        if len(row) >= 2:
+            row.sort(key=lambda pb: pb[0][0])
+            found.append(f"카드 열 {len(row)}개(제목 띠+본문 상자, '{row[0][0][4]}'…) — 열마다 제목 행·본문 행인 표로")
+    band_rows: dict[tuple[int, int], list] = {}
+    for b in boxes:
+        band_rows.setdefault((round(b[1] / 2), round((b[3] - b[1]) / 2)), []).append(b)
+    for row in band_rows.values():
+        row = sorted(set(row))
+        run = [row[0]]
+        for b in row[1:] + [None]:
+            if b is not None and abs(b[0] - run[-1][2]) <= gap:
+                run.append(b)
+                continue
+            if len(run) >= 3 and (run[0][3] - run[0][1]) <= 120:
+                found.append(f"띠 {len(run)}칸(맞닿은 글 상자, '{run[0][4]}'…) — 한 행짜리 표로")
+            if b is not None:
+                run = [b]
     return found
 
 
@@ -997,6 +1056,9 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                   # 2026-12-10 사용자: AI가 만든 티 — 0.5pt 아닌 글자 크기·줄간격(CB18), 표 셀 세로 가운데 아님(CB19),
                   # 개체 좌우 안쪽 여백 다름·0.05cm 아님(CB20). 모두 최신 내보내기 PPTX에서 잰다.
                   "CB18": "ERROR", "CB19": "ERROR", "CB20": "ERROR",
+                  # 2026-12-10 사용자: 표 행·열 간격 동일·짧은 열 가운데·서술 열 왼쪽(CB21),
+                  # 글자 키우기는 거버닝·전체 본문보다 크지 않게(CB22).
+                  "CB21": "ERROR", "CB22": "ERROR",
                   **lb.get("levels", {})}
         try:
             import content_balance_check as cb
@@ -1031,11 +1093,11 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
             deck = max(decks, key=lambda d: d.stat().st_mtime)
             newest_svg = max((p.path.stat().st_mtime for p in pages), default=0.0)
             if deck.stat().st_mtime + 1 < newest_svg:
-                rep.add("WARN", "CB16", 0, f"{deck.name}이 SVG보다 오래되어 넘침·겹침·수식 여백·0.5pt·셀 정렬·안쪽 여백(CB16–CB20) 검사를 건너뜀 — 내보낸 뒤 다시 실행")
+                rep.add("WARN", "CB16", 0, f"{deck.name}이 SVG보다 오래되어 넘침·겹침·수식 여백·0.5pt·셀 정렬·안쪽 여백·표 행열·글자 과대(CB16–CB22) 검사를 건너뜀 — 내보낸 뒤 다시 실행")
             else:
                 try:
                     import pptx_fill_check
-                    found = [f for f in pptx_fill_check.check(deck) if f["code"] in ("CB16", "CB17", "CB18", "CB19", "CB20")]
+                    found = [f for f in pptx_fill_check.check(deck) if f["code"] in ("CB16", "CB17", "CB18", "CB19", "CB20", "CB21", "CB22")]
                 except Exception as exc:  # noqa: BLE001
                     rep.add("WARN", "CB16", 0, f"PPTX 넘침·겹침 검사 실패({deck.name}): {exc}")
                 else:

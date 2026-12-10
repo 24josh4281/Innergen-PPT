@@ -860,12 +860,12 @@ def _auto_table_spacing(table: ET.Element) -> bool:
 
 
 def _mixed_alignment(table: ET.Element) -> Optional[str]:
-    """CB11 (2026-12-07 user rule): one table, one horizontal alignment.
+    """CB11 (2026-12-07 user rule, per column since 2026-12-10): one body column, one alignment.
 
-    The exporter (svg_to_pptx native table) now writes every cell of an authored table with
-    one alignment — centred unless style.align names another — so only tables that opt out
-    (style.uniform_align: false, source-PPTX tables) can still mix. TOC tables are exempt.
-    Returns a description of the mix, or None."""
+    The exporter writes authored tables centred, then pptx_fill_check.layout_tables (CB21) sets
+    each body column: centred when its cells hold the same 1–2 lines, left for descriptions. So
+    only tables that opt out (style.uniform_align: false, source-PPTX tables) can still mix inside
+    a column. TOC tables are exempt. Returns a description of the mix, or None."""
     meta = _table_meta(table)
     if not meta or TOC_TABLE_RX.search(table.get("id") or ""):
         return None
@@ -874,20 +874,20 @@ def _mixed_alignment(table: ET.Element) -> Optional[str]:
         return None
     rows = meta.get("rows") or []
     header = int(meta.get("header_rows", 1) or 0)
-    seen: dict[str, int] = {}
+    by_col: dict[int, set[str]] = {}
     for r in rows[header:]:
-        for c in r:
+        for j, c in enumerate(r):
             if not isinstance(c, dict):
                 continue
             paras = c.get("paragraphs") or [{"text": c.get("text", "")}]
             for p in paras:
                 text = (p.get("text") or "".join(run.get("text", "") for run in p.get("runs", []))).strip()
                 if text:
-                    a = p.get("align") or c.get("align") or style.get("align") or "l"
-                    seen[a] = seen.get(a, 0) + 1
-    if len(seen) < 2:
+                    by_col.setdefault(j, set()).add(p.get("align") or c.get("align") or style.get("align") or "l")
+    mixed = [j + 1 for j, seen in sorted(by_col.items()) if len(seen) > 1]
+    if not mixed:
         return None
-    return " · ".join(f"{a} {n}칸" for a, n in sorted(seen.items()))
+    return f"{', '.join(map(str, mixed))}열 안에서 섞임"
 
 
 def _body_size(lines) -> float:
@@ -1023,8 +1023,8 @@ def analyse_text_fill(items: list[Item], cw: float, ch: float, page: str) -> lis
         mix = _mixed_alignment(tb)
         if mix and not TOC_TABLE_RX.search(page):
             out.append(Finding("CB11", page, (0, 0, 0, 0), 0.0, 0.0,
-                               note=f"표 '{tb.get('id') or ''}' 정렬이 섞임({mix}) — 표 하나는 한 정렬(가운데)로 통일: "
-                                    "style.uniform_align을 지우면 내보낼 때 모두 가운데로 맞춰집니다"))
+                               note=f"표 '{tb.get('id') or ''}' 정렬이 {mix} — 열마다 한 정렬: "
+                                    "style.uniform_align을 지우면 내보낼 때 열별로 맞춰집니다(같은 1~2줄 열 가운데, 서술 열 왼쪽)"))
     return out
 
 

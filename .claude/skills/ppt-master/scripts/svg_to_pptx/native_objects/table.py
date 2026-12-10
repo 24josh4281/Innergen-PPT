@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
+from pathlib import Path
 from dataclasses import dataclass, replace
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -867,7 +869,64 @@ _SINGLE_LINE = 1.2          # PowerPoint single line = 1.2 × font size
 _PT_EMU = 12700
 
 
+# 2026-12-10 user: cells broke a word early although room was left. The fixed estimate below
+# (Hangul 0.93 em, "·" 0.55 em) is wider than the real glyphs (IBM Plex Sans KR: 0.89 / 0.33 em),
+# so explicit breaks came a line too soon. When the table's font file is found, widths are measured.
+_FONT_DIRS = (
+    Path(__file__).resolve().parents[3] / "assets" / "fonts",
+    Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Windows" / "Fonts",
+    Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts",
+    Path.home() / "Library" / "Fonts",
+    Path.home() / ".local" / "share" / "fonts",
+    Path("/usr/share/fonts"),
+)
+_MEASURE_FONT: list[Any] = [None]          # PIL font for the table being built, or None
+_FONT_CACHE: dict[str, Any] = {}
+_EM_CACHE: dict[tuple[int, str], float] = {}
+
+
+def _measure_font(family: str | None) -> Any:
+    """PIL font (1000 px) for a typeface's regular file, or None when PIL or the file is missing."""
+    key = re.sub(r"[\s_-]", "", (family or "").lower())
+    if not key:
+        return None
+    if key not in _FONT_CACHE:
+        _FONT_CACHE[key] = None
+        try:
+            from PIL import ImageFont
+        except Exception:  # noqa: BLE001 - estimate without PIL
+            return None
+        found = []
+        for d in _FONT_DIRS:
+            try:
+                if d.is_dir():
+                    found += [f for f in d.rglob("*") if f.suffix.lower() in (".ttf", ".otf")
+                              and re.sub(r"[\s_-]", "", f.stem.lower()) in (key, key + "regular")]
+            except OSError:
+                continue
+        for f in sorted(found, key=lambda f: "regular" not in f.stem.lower()):
+            try:
+                _FONT_CACHE[key] = ImageFont.truetype(str(f), 1000)
+                break
+            except Exception:  # noqa: BLE001
+                continue
+    return _FONT_CACHE[key]
+
+
 def _char_em(ch: str) -> float:
+    font = _MEASURE_FONT[0]
+    if font is not None:
+        k = (id(font), ch)
+        if k not in _EM_CACHE:
+            try:
+                _EM_CACHE[k] = font.getlength(ch) / 1000 or _estimate_em(ch)
+            except Exception:  # noqa: BLE001
+                _EM_CACHE[k] = _estimate_em(ch)
+        return _EM_CACHE[k]
+    return _estimate_em(ch)
+
+
+def _estimate_em(ch: str) -> float:
     if ch == " ":
         return 0.28
     if unicodedata.east_asian_width(ch) in ("W", "F"):
@@ -882,7 +941,7 @@ def _estimated_lines(text: str, size_pt: float, width_pt: float) -> int:
         width, n = 0.0, 1
         for word in para.split(" "):
             w = sum(_char_em(c) for c in word) * size_pt
-            add = w if width == 0 else w + 0.28 * size_pt
+            add = w if width == 0 else w + _char_em(" ") * size_pt
             if width and width + add > width_pt:
                 n += 1
                 width = w
@@ -942,7 +1001,7 @@ _CELL_ORPHAN_RATIO = 0.35       # a last line under 35% of the cell width is a d
 # line and can strand a word the estimate did not: an estimated last line under half the
 # cell is re-broken too.
 _CELL_RISK_RATIO = 0.50
-_CELL_FITS_ONE_LINE = 1.08      # estimate within 8% of the cell width: treat as one line
+_CELL_FITS_ONE_LINE = 1.08      # estimate within 8% of the cell width: treat as one line (measured fonts: 1.0)
 _SEPARATORS = frozenset(("·", "ㆍ", "→", "←", "+", "/", "|", "-", "–", "—", "=", "×"))
 _CELL_WRAP_MARGIN = 0.95
 
@@ -965,8 +1024,8 @@ def _balanced_cell_lines(text: str, size_pt: float, width_pt: float, max_lines: 
     if len(words) < 3 or "\n" in text or width_pt <= 0:
         return None
     widths = [sum(_char_em(c) for c in w) * size_pt for w in words]
-    space = 0.28 * size_pt
-    limit = width_pt * _CELL_WRAP_MARGIN
+    space = _char_em(" ") * size_pt
+    limit = width_pt * (0.98 if _MEASURE_FONT[0] else _CELL_WRAP_MARGIN)   # measured glyphs need little slack
 
     def breaks(cap: float) -> list[list[str]]:
         lines, cur, cur_w = [], [], 0.0
@@ -982,22 +1041,67 @@ def _balanced_cell_lines(text: str, size_pt: float, width_pt: float, max_lines: 
 
     if max(widths) > limit:
         return None
-    if sum(widths) + space * (len(words) - 1) <= _CELL_FITS_ONE_LINE * width_pt:
+    if sum(widths) + space * (len(words) - 1) <= (1.0 if _MEASURE_FONT[0] else _CELL_FITS_ONE_LINE) * width_pt:
         return None                       # near one line: PowerPoint's narrower glyphs keep it on one
     greedy = breaks(limit)
     if len(greedy) < 2 or len(greedy) > max_lines:
         return None                       # one line, or no height for explicit lines
-    last = sum(widths[len(words) - len(greedy[-1]):]) + space * (len(greedy[-1]) - 1)
-    if last >= _CELL_RISK_RATIO * width_pt:
+
+    def last_of(lines: list[list[str]]) -> float:
+        return sum(widths[len(words) - len(lines[-1]):]) + space * (len(lines[-1]) - 1)
+
+    orphan = _CELL_ORPHAN_RATIO * width_pt
+    if _MEASURE_FONT[0]:
+        # PowerPoint fills a line to the full width; the safe limit can hide the word it strands there
+        full = breaks(width_pt)           # measured glyph widths match PowerPoint's own
+        if len(full) < 2 or len(full[-1]) > 1 or last_of(full) >= orphan:
+            return None                   # measured glyphs: only a single stranded word is re-broken
+        greedy = full
+        orphan = widths[-2] + space + widths[-1]   # least change: the stranded word gets one companion
+    elif last_of(greedy) >= _CELL_RISK_RATIO * width_pt:
         return None
-    lo, hi = max(widths), limit
-    for _ in range(24):
-        mid = (lo + hi) / 2
-        if len(breaks(mid)) <= len(greedy):
-            hi = mid
-        else:
+    # Same line count; the shortest line as long as it can be (max-min split; with measured glyphs only
+    # as long as clears a stranded word), then every line from the top filled as far as that allows. Upper lines stay full (no break while room is left on the
+    # line, 2026-12-10 user) and only the stranded last word gets company.
+    n, k = len(words), len(greedy)
+    pre = [0.0]
+    for ww in widths:
+        pre.append(pre[-1] + ww)
+
+    def span(i: int, j: int) -> float:
+        return pre[j] - pre[i] + space * (j - i - 1)
+
+    memo: dict[tuple[int, int, float], bool] = {}
+
+    def can(i: int, m: int, floor: float) -> bool:
+        """Words i.. fit in m lines, each within the limit and at least `floor` wide."""
+        if m == 0:
+            return i == n
+        key = (i, m, floor)
+        if key not in memo:
+            memo[key] = any(floor <= span(i, j) <= limit and can(j, m - 1, floor)
+                            for j in range(i + 1, n - m + 2))
+        return memo[key]
+
+    floors = sorted({span(i, j) for i in range(n) for j in range(i + 1, n + 1) if span(i, j) <= limit})
+    lo, hi = 0, len(floors) - 1
+    while lo < hi:                        # largest floor that still splits into k lines
+        mid = (lo + hi + 1) // 2
+        if can(0, k, floors[mid]):
             lo = mid
-    return [" ".join(line) for line in breaks(hi)]
+        else:
+            hi = mid - 1
+    floor = floors[lo]
+    if _MEASURE_FONT[0]:                  # least change: last line just clear of a stranded word
+        floor = min(floor, next((f for f in floors if f >= orphan - 0.01), floor))
+    if not can(0, k, floor):
+        return None
+    cuts, i = [], 0
+    for m in range(k, 0, -1):
+        j = max(j for j in range(i + 1, n - m + 2) if floor <= span(i, j) <= limit and can(j, m - 1, floor))
+        cuts.append(" ".join(words[i:j]))
+        i = j
+    return cuts                           # a word still alone: pptx_fill_check widens the column
 
 
 _CONTINUES = ("·", "ㆍ", ",", "(", "→", "+", "/", "및", "와", "과")
@@ -1062,7 +1166,9 @@ def uniform_table_align(table_id: str, style: dict[str, Any], preserve_source_st
     2026-12-07 user rule: a table whose columns mix left and centred cells reads as unfinished,
     so authored tables use one alignment, centred unless ``style.align`` names another. Source-PPTX
     tables (1:1 routes), TOC tables (chapter/section titles stay left) and tables that set
-    ``style.uniform_align: false`` keep their per-cell alignment.
+    ``style.uniform_align: false`` keep their per-cell alignment. After export,
+    pptx_fill_check.layout_tables (CB21, 2026-12-10 user) re-aligns body columns: a column whose
+    cells hold the same 1–2 lines stays centred, a column of descriptions goes left.
     """
     if preserve_source_style or style.get("uniform_align") is False or _TOC_TABLE_RX.search(table_id or ""):
         return None
@@ -1083,6 +1189,7 @@ def _build_native_table(elem: ET.Element, ctx: ConvertContext, payload: dict[str
     body_text = _clean_hex(style.get("body_text"), "#1F2937")
     band_fill = _clean_hex(style.get("band_fill"), "#F3F6FA")
     font_face = str(style["font_family"]) if style.get("font_family") else None
+    _MEASURE_FONT[0] = _measure_font(font_face)
     body_font_size = _font_size_hpt(style.get("font_size"), 18)
     band_rows_enabled = _table_bool(
         style.get("band_row"),

@@ -11,8 +11,9 @@ PowerPoint can be checked without its SVG source:
   CB09 표 행 여백 — multi-line table row whose fullest cell fills < 50%
   CB10 상자 글 작음 — multi-line box/cell text below 8 pt on a 10-inch slide
        (scaled with the slide width)
-  CB11 표 정렬 섞임 — one non-TOC table mixes left and centred body cells
-       (2026-12-07 user: one table, one alignment); `--fix` centres them
+  CB11 표 정렬 섞임 — one body column of a non-TOC table mixes left and
+       centred cells (2026-12-07 user; per column since 2026-12-10); `--fix`
+       aligns each column by the CB21 rule
   CB12 같은 묶음 글자 크기 불일치 (ERROR) — boxes of one shape (same fill,
        width and height) carry different body sizes; `--fix` never grows one
        box alone: a size step goes to every sibling or none (2026-12-04 user)
@@ -41,6 +42,10 @@ PowerPoint can be checked without its SVG source:
        (no anchor = PowerPoint top). svg_to_pptx writes anchor on every cell.
   CB20 안쪽 여백 (ERROR, 2026-12-10 user) — a filled text shape whose left and right insets
        differ, whose insets are off the 0.05 cm grid, or that differs from same-size boxes.
+  CB21 표 행·열 간격·정렬 (ERROR, 2026-12-10 user) — rows/columns that could be equal are not,
+       or a body column breaks the rule (same 1–2 lines centred, descriptions left). Export fixes it.
+  CB22 글자 과대 (ERROR, 2026-12-10 user) — multi-line body text above min(governing, deck body
+       median + 2 pt); `--fix` never grows text past that cap.
   W01  비즈니스 어투 (ERROR/WARN per word, 2026-12-10 user) — pure-Korean coinages and chatty
        tone from docs/styles/innergen/business-wording-v38.json (business_wording.py).
 
@@ -53,7 +58,7 @@ content_balance_check.py so the SVG gate and this check agree.
 Usage:
     python3 scripts/pptx_fill_check.py deck.pptx [--pages 3,5-9] [--json out.json] [--strict]
 
-`--strict` exits 1 when an ERROR (CB08, CB09, CB11, CB12, CB14–CB20, W01 ERROR words) is left (use it as an export gate).
+`--strict` exits 1 when an ERROR (CB08, CB09, CB11, CB12, CB14–CB22, W01 ERROR words) is left (use it as an export gate).
 `--codes CB14` limits the check, `--fix` and `--strict` to the listed codes.
 
 Dependencies: lxml
@@ -61,6 +66,7 @@ Dependencies: lxml
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import posixpath
@@ -384,18 +390,17 @@ def check_slide(root, sw: float, sh: float, page: int) -> list[dict]:
                 out.append({"code": "CB09", "page": page, "fill": round(best, 2),
                             "msg": f"표 '{name}' {ri + 1}행(높이 {rh:.0f}pt) 여러 줄 칸 글이 {best:.0%}만 채움 — "
                                    "글자 한 단계 키우기 · 줄간격 150%, 그래도 남으면 행 높이를 줄여 본문 영역에 돌려주세요"})
-        # CB11 (2026-12-07 user rule): one table, one alignment — mixed left/centred columns read as unfinished.
-        seen: dict[str, int] = {}
-        for cells in col_cells.values():
-            for ps in cells:
-                for p in ps:
-                    if p["text"].strip():
-                        a = p["algn"] or "l"
-                        seen[a] = seen.get(a, 0) + 1
-        if len(seen) > 1 and not is_toc:
+        # CB11 (2026-12-07 user rule, per column since 2026-12-10): one column, one alignment — a column
+        # whose body cells mix left and centred reads as unfinished. Which one a column takes is CB21.
+        mixed = []
+        for j, cells in col_cells.items():
+            seen = {p["algn"] or "l" for ps in cells for p in ps if p["text"].strip()}
+            if len(seen) > 1:
+                mixed.append(j + 1)
+        if mixed and not is_toc:
             out.append({"code": "CB11", "page": page, "fill": None,
-                        "msg": f"표 '{name}' 정렬이 섞임(" + " · ".join(f"{a} {n}칸" for a, n in sorted(seen.items()))
-                               + ") — 표 하나는 한 정렬(가운데)로 통일(--fix가 가운데로 맞춤)"})
+                        "msg": f"표 '{name}' {', '.join(map(str, mixed))}열 안에서 정렬이 섞임 — 열마다 한 정렬"
+                               "(같은 1~2줄 열은 가운데, 서술 열은 왼쪽; --fix·내보내기가 맞춤)"})
     if small:
         out.append({"code": "CB10", "page": page, "fill": None,
                     "msg": f"여러 줄 상자·칸 글 {small}곳이 {floor:g}pt 미만 — 본문은 {floor:g}pt 이상, 칸이 남으면 {cb.BODY_STEP_PT * scale:g}pt"})
@@ -479,7 +484,8 @@ def _column_twins(root, groups: list[list[dict]], size0: float) -> bool:
     return False
 
 
-def fix_family(groups: list[list[dict]], scale: float, lock_size: bool = False) -> list[str]:
+def fix_family(groups: list[list[dict]], scale: float, lock_size: bool = False,
+               cap: float | None = None) -> list[str]:
     """Rows on one page that start from the same body size get ONE size and line spacing
     (user's order: text up to +2 pt on a 0.5 pt grid, then up to 1.5 lines), keeping every
     box's line count and staying under FIX_MAX_FILL. `lock_size` keeps the text size (column
@@ -490,7 +496,8 @@ def fix_family(groups: list[list[dict]], scale: float, lock_size: bool = False) 
     recs = [r for g in groups for r in g]
     base = {id(r): _measure(r, 1.0, None) for r in recs}
     grid = {k * 0.5 * scale for k in range(16, 25)}          # 8 … 12 pt on a 10-inch slide
-    sizes = [size0] if lock_size else sorted({size0} | {s for s in grid if size0 - 0.01 <= s <= size0 + 2.01})
+    sizes = [size0] if lock_size else sorted({size0} | {s for s in grid if size0 - 0.01 <= s <= size0 + 2.01
+                                                         and (cap is None or s <= cap + 0.01)})  # CB22
     best = None
     for s in sizes:
         f = s / size0
@@ -526,24 +533,9 @@ def _apply(r: dict, f: float, pct: int | None) -> None:
 
 
 def center_tables(root) -> int:
-    """CB11 fix: every paragraph of every non-TOC table on the slide centred. Returns paragraphs changed."""
-    n = 0
-    for gf in root.iter("{%s}graphicFrame" % NS["p"]):
-        nv = _q(gf, "p:nvGraphicFramePr/p:cNvPr")
-        if nv is not None and re.search(r"toc|목차", nv.get("name") or "", re.I):
-            continue
-        for p in gf.iter("{%s}p" % NS["a"]):
-            if not "".join(t.text or "" for t in p.iter("{%s}t" % NS["a"])).strip():
-                continue
-            ppr = p.find("a:pPr", NS)
-            if ppr is None:
-                ppr = etree.SubElement(p, "{%s}pPr" % NS["a"])
-                p.remove(ppr)
-                p.insert(0, ppr)
-            if ppr.get("algn") != "ctr":
-                ppr.set("algn", "ctr")
-                n += 1
-    return n
+    """CB11 fix: header rows centred, body columns by column_aligns (same 1–2 lines centred, descriptions
+    left), TOC tables left alone. Returns paragraphs changed."""
+    return sum(align_table(tbl) for _, tbl in list(_table_frames(root)))
 
 
 def fix(path: Path, out: Path, pages: str | None = None, codes: set[str] | None = None) -> list[str]:
@@ -560,6 +552,8 @@ def fix(path: Path, out: Path, pages: str | None = None, codes: set[str] | None 
     order = [target[s.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")]
              for s in pres.findall("p:sldIdLst/p:sldId", NS)]
     keep = _pages(pages, len(order))
+    body = deck_body_pt([etree.fromstring(z.read(t if t.startswith("ppt/") else "ppt/" + t.lstrip("/").replace("ppt/", "", 1)))
+                         for t in order], sw, sh)
     changed: dict[str, bytes] = {}
     log = []
     for i, t in enumerate(order, 1):
@@ -573,14 +567,15 @@ def fix(path: Path, out: Path, pages: str | None = None, codes: set[str] | None 
             if covered:
                 log.append(f"p{i}: 그림에 가려진 글 {bring_front(covered)}개 → 맨 앞으로")
                 changed[name] = b""
-        if codes is None or "CB16" in codes or "CB17" in codes:
-            fixes = ((fit_tables(root) if codes is None or "CB16" in codes else [])
+        if codes is None or "CB16" in codes or "CB17" in codes or "CB21" in codes:
+            fixes = ((layout_tables(root) if codes is None or "CB21" in codes else [])
+                     + (fit_tables(root) if codes is None or "CB16" in codes else [])
                      + (center_equations(root) if codes is None or "CB17" in codes else []))
             for note in fixes:
                 log.append(f"p{i}: {note}")
                 changed[name] = b""
         if any(f["code"] == "CB11" for f in found):
-            log.append(f"p{i}: 표 정렬 통일 → 가운데 {center_tables(root)}칸")
+            log.append(f"p{i}: 표 열별 정렬 → {center_tables(root)}문단")
             changed[name] = b""
         hits = [f for f in found if f["code"] == "CB08"]
         if not hits:
@@ -593,7 +588,7 @@ def fix(path: Path, out: Path, pages: str | None = None, codes: set[str] | None 
         for fam in families.values():
             groups = [f["_group"] for f in fam]
             twins = _column_twins(root, groups, _size0(groups[0]))
-            notes = fix_family(groups, fam[0]["_scale"], lock_size=twins)
+            notes = fix_family(groups, fam[0]["_scale"], lock_size=twins, cap=size_cap(root, sw, sh, body))
             if twins:
                 notes = [n + " (같은 열 상자와 글자 크기 맞춤)" for n in notes]
             for f, note in zip(fam, notes):
@@ -1198,11 +1193,474 @@ def center_equations(root) -> list[str]:
     return notes
 
 
+# ---- CB21 (2026-12-10 user): "표에서도 세로 가운데 정렬, 왠만하면 행과 열의 간격 동일" and
+# "표 본문도 2줄이 넘지 않고 동일 줄이면 가운데 정렬, 두줄 이상 기술이면 왼쪽 정렬".
+# Rows and columns grown in proportion to their text read as machine-made; one alignment for a whole
+# table centres long descriptions. layout_tables sets both at export, table_layout_check reports them.
+EQ_COL_NARROW = 0.6      # a column narrower than 0.6 × the widest (번호·구분·항목명) keeps its width
+EQ_TOL_PT = 1.0          # rows/columns within 1 pt count as equal
+CTR_MAX_LINES = 2        # a column whose body cells all hold the same 1–2 lines is centred
+
+
+def _frame_name(gf) -> str:
+    nv = gf.find("p:nvGraphicFramePr/p:cNvPr", NS)
+    return (nv.get("name") if nv is not None else None) or "표"
+
+
+def _table_frames(root):
+    """(graphicFrame, tbl) of the tables PowerPoint draws, TOC tables left out (chapter titles stay left)."""
+    for gf in root.iter("{%s}graphicFrame" % NS["p"]):
+        if any(isinstance(a.tag, str) and etree.QName(a).localname == "Fallback" for a in gf.iterancestors()):
+            continue
+        tbl = gf.find(".//a:tbl", NS)
+        if tbl is None or re.search(r"toc|목차", _frame_name(gf), re.I):
+            continue
+        yield gf, tbl
+
+
+def _merged(tbl) -> bool:
+    return any(tc.get("hMerge") or tc.get("vMerge") or int(tc.get("gridSpan", "1")) > 1
+               or int(tc.get("rowSpan", "1")) > 1 for tc in tbl.iter("{%s}tc" % NS["a"]))
+
+
+def _head_rows(tbl) -> int:
+    pr = _q(tbl, "a:tblPr")
+    return 0 if pr is not None and pr.get("firstRow") == "0" else 1
+
+
+def _cell_lines(tc, w: float) -> int:
+    ml, mr, _, _ = _cell_margins(tc)
+    return _block([_para(p, max(1.0, w - ml - mr) * WRAP_SLACK) for p in tc.findall("a:txBody/a:p", NS)])[0]
+
+
+def column_aligns(tbl) -> dict[int, str]:
+    """Body alignment per grid column: centred when every non-empty body cell of the column holds the
+    same number of lines, at most CTR_MAX_LINES; left when it holds descriptions (more lines, or a mix)."""
+    cols = [int(c.get("w")) / PT for c in tbl.findall("a:tblGrid/a:gridCol", NS)]
+    counts: dict[int, list[int]] = {}
+    for tr in tbl.findall("a:tr", NS)[_head_rows(tbl):]:
+        ci = 0
+        for tc in tr.findall("a:tc", NS):
+            span = int(tc.get("gridSpan", "1"))
+            j, ci = ci, ci + 1
+            if span > 1 or tc.get("hMerge") or tc.get("vMerge") or int(tc.get("rowSpan", "1")) > 1:
+                continue
+            n = _cell_lines(tc, cols[j])
+            if n:
+                counts.setdefault(j, []).append(n)
+    return {j: ("ctr" if max(ns) <= CTR_MAX_LINES and len(set(ns)) == 1 else "l") for j, ns in counts.items()}
+
+
+def _cell_paras(tc):
+    return [p for p in tc.findall("a:txBody/a:p", NS)
+            if "".join(t.text or "" for t in p.iter("{%s}t" % NS["a"])).strip()]
+
+
+def _set_algn(p, algn: str) -> bool:
+    ppr = p.find("a:pPr", NS)
+    cur = (ppr.get("algn") if ppr is not None else None) or "l"
+    if cur == algn:
+        return False
+    if ppr is None:
+        ppr = etree.Element("{%s}pPr" % NS["a"])
+        p.insert(0, ppr)
+    if algn == "l":
+        ppr.attrib.pop("algn", None)
+    else:
+        ppr.set("algn", algn)
+    return True
+
+
+def align_table(tbl) -> int:
+    """Header rows centred; body columns by column_aligns. Returns paragraphs changed."""
+    plan, head, n = column_aligns(tbl), _head_rows(tbl), 0
+    for ri, tr in enumerate(tbl.findall("a:tr", NS)):
+        for j, tc in enumerate(tr.findall("a:tc", NS)):
+            want = "ctr" if ri < head else plan.get(j)
+            if want is None or int(tc.get("gridSpan", "1")) > 1:
+                continue
+            n += sum(_set_algn(p, want) for p in _cell_paras(tc))
+    return n
+
+
+def _unbreak(tbl, cols: set[int]) -> None:
+    """Drop the balanced <a:br/> the exporter put in cells of resized columns (PowerPoint rewraps)."""
+    for tr in tbl.findall("a:tr", NS):
+        for j, tc in enumerate(tr.findall("a:tc", NS)):
+            if j not in cols:
+                continue
+            for p in tc.findall("a:txBody/a:p", NS):
+                for br in p.findall("a:br", NS):
+                    prev = br.getprevious()
+                    run = etree.Element("{%s}r" % NS["a"])
+                    rpr = prev.find("a:rPr", NS) if prev is not None and etree.QName(prev).localname == "r" else None
+                    if rpr is not None:
+                        run.append(copy.deepcopy(rpr))
+                    etree.SubElement(run, "{%s}t" % NS["a"]).text = " "
+                    br.addprevious(run)
+                    p.remove(br)
+
+
+def _row_fills(tbl) -> list[tuple[int, float]]:
+    """(most lines, fullest cell fill) per row, the CB09 measure."""
+    cols = [int(c.get("w")) / PT for c in tbl.findall("a:tblGrid/a:gridCol", NS)]
+    out = []
+    for tr in tbl.findall("a:tr", NS):
+        rh, n_max, best, ci = int(tr.get("h")) / PT, 0, 0.0, 0
+        for tc in tr.findall("a:tc", NS):
+            w = sum(cols[ci:ci + int(tc.get("gridSpan", "1"))])
+            ci += 1
+            ml, mr, mt, mb = _cell_margins(tc)
+            n, h, _ = _block([_para(p, max(1.0, w - ml - mr)) for p in tc.findall("a:txBody/a:p", NS)])
+            if n:
+                n_max = max(n_max, n)
+                best = max(best, h / max(1.0, rh - mt - mb))
+        out.append((n_max, best))
+    return out
+
+
+def _even_columns(tbl) -> str | None:
+    """Columns other than the narrow 번호·구분 ones share one width, when every row still fits the frame."""
+    grid = tbl.findall("a:tblGrid/a:gridCol", NS)
+    cols = [int(c.get("w")) for c in grid]
+    if len(cols) < 2:
+        return None
+    top = max(cols)
+    while True:                          # equal widths lower the widest; a column that then qualifies joins
+        free = [j for j, w in enumerate(cols) if w >= EQ_COL_NARROW * top - 1]
+        share_now = sum(cols[j] for j in free) / len(free)
+        if abs(share_now - top) < 1:
+            break
+        top = share_now
+    if len(free) < 2 or max(cols[j] for j in free) - min(cols[j] for j in free) <= EQ_TOL_PT * PT:
+        return None
+    total = sum(cols[j] for j in free)
+    share, rest = divmod(total, len(free))
+    new = list(cols)
+    for k, j in enumerate(free):
+        new[j] = share + (1 if k < rest else 0)
+    frame = sum(int(tr.get("h")) for tr in tbl.findall("a:tr", NS)) / PT
+    keep = copy.deepcopy(tbl)
+    _unbreak(tbl, set(free))
+    for c, w in zip(grid, new):
+        c.set("w", str(w))
+    if sum(_need_only(tbl)) > frame + 0.5:
+        tbl.getparent().replace(tbl, keep)
+        return None
+    return f"열 {len(free)}개 같은 폭 {share / PT:.1f}pt"
+
+
+def _even_rows(tbl) -> str | None:
+    """Body rows share the frame equally; a row whose text needs more keeps its need and the others
+    share the rest. Skipped when a multi-line row would drop under the CB09 fill."""
+    trs = tbl.findall("a:tr", NS)
+    head = _head_rows(tbl)
+    body = trs[head:]
+    if len(body) < 2:
+        return None
+    hs = [int(tr.get("h")) / PT for tr in body]
+    if max(hs) - min(hs) <= EQ_TOL_PT:
+        return None
+    need = _need_only(tbl)[head:]
+    total, fixed = sum(hs), {}
+    while True:
+        rest = [i for i in range(len(body)) if i not in fixed]
+        if not rest:
+            return None
+        share = (total - sum(fixed.values())) / len(rest)
+        grow = {i: need[i] for i in rest if need[i] > share + 0.01}
+        if not grow:
+            break
+        fixed.update(grow)
+    new = [fixed.get(i, share) for i in range(len(body))]
+    if all(abs(a - b) <= EQ_TOL_PT for a, b in zip(new, hs)):
+        return None
+    before = _row_fills(tbl)[head:]
+    saved = [tr.get("h") for tr in body]
+    emu = [int(round(h * PT)) for h in new]
+    emu[-1] += int(round(total * PT)) - sum(emu)
+    for tr, h in zip(body, emu):
+        tr.set("h", str(h))
+    try:
+        import content_balance_check as cb
+        floor = cb.TABLE_FILL_MIN
+    except Exception:  # noqa: BLE001
+        floor = 0.5
+    after = _row_fills(tbl)[head:]
+    if any(n >= 2 and f < floor <= b for (n, f), (_, b) in zip(after, before)):
+        for tr, h in zip(body, saved):
+            tr.set("h", h)
+        return None
+    return f"본문 행 {len(body)}개 같은 높이 {share:.1f}pt" + (f"(글이 많은 {len(fixed)}행 제외)" if fixed else "")
+
+
+# ---- stranded word (2026-12-10 user: 여백이 넉넉한데 한 단어씩 줄바꿈) --------------------------
+# A cell whose last line is one short word while a neighbour column has room: the narrow column is
+# widened just enough to pull the word back, taking width from columns whose cells keep their line
+# count. Widths are measured with the cell's font when the file is found (svg_to_pptx table.py).
+ORPHAN_RATIO = 0.35          # a single word alone on a last line under 35% of the width = stranded
+ORPHAN_GROW_MAX = 0.40       # widen a column by at most 40% of its width
+WRAP_FIT = 0.98              # measured glyphs: PowerPoint fills a line to about 98% of the text width
+_SEP = frozenset(("·", "ㆍ", "→", "←", "+", "/", "|", "-", "–", "—", "=", "×"))
+
+
+def _font_for(tc):
+    try:
+        from svg_to_pptx.native_objects.table import _measure_font
+    except Exception:  # noqa: BLE001 - estimate without the exporter
+        return None
+    for tag in ("a:ea", "a:latin"):
+        el = tc.find(f".//a:rPr/{tag}", NS)
+        if el is not None and el.get("typeface"):
+            return _measure_font(el.get("typeface"))
+    return None
+
+
+def _cell_words(tc) -> list[tuple[float, bool, list[str]]]:
+    """(size pt, bold, words) per paragraph; explicit breaks read as spaces, a lone '·' sticks to the
+    word before it (PowerPoint never starts a line with it in these decks)."""
+    out = []
+    for p in tc.findall("a:txBody/a:p", NS):
+        text, size, bold = "", None, False
+        for el in p:
+            tag = etree.QName(el).localname
+            if tag == "br":
+                text += " "
+            elif tag in ("r", "fld"):
+                text += "".join(t.text or "" for t in el.iter("{%s}t" % NS["a"]))
+                rpr = el.find("a:rPr", NS)
+                if rpr is not None and rpr.get("sz") and size is None:
+                    size = int(rpr.get("sz")) / 100
+                bold = bold or (rpr is not None and rpr.get("b") == "1")
+            elif tag == "m":
+                return []                        # Office Math: leave the cell alone
+        words: list[str] = []
+        for w in text.split(" "):
+            if not w:
+                continue
+            if words and w in _SEP:
+                words[-1] += " " + w
+            else:
+                words.append(w)
+        if words:
+            out.append((size or DEF_SIZE, bold, words))
+    return out
+
+
+def _wrap_widths(words, size, bold, font, avail) -> list[float]:
+    """Greedy word wrap at `avail` pt; widths of the lines."""
+    k = size * (1.04 if bold else 1.0)
+    em = (lambda s: font.getlength(s) / 1000) if font is not None else (lambda s: sum(_char_em(c) for c in s))
+    sp = em(" ") * k
+    lines, cur = [], -1.0
+    for w in words:
+        ww = em(w) * k
+        if cur >= 0 and cur + sp + ww > avail:
+            lines.append(cur)
+            cur = ww
+        else:
+            cur = ww if cur < 0 else cur + sp + ww
+    lines.append(cur)
+    return lines
+
+
+def _min_avail(paras, font, avail, lines_of) -> float:
+    """Smallest text width at which every paragraph keeps lines_of(paragraph index) lines or fewer."""
+    lo, hi = 1.0, avail
+    for _ in range(20):
+        mid = (lo + hi) / 2
+        if all(len(_wrap_widths(w, s, b, font, mid)) <= lines_of(i) for i, (s, b, w) in enumerate(paras)):
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def _br_segments(tc):
+    """(size, bold, line text) for every explicit line of the cell."""
+    out = []
+    for p in tc.findall("a:txBody/a:p", NS):
+        cur, size, bold = "", DEF_SIZE, False
+        for el in p:
+            tag = etree.QName(el).localname
+            if tag == "br":
+                out.append((size, bold, cur))
+                cur = ""
+            elif tag in ("r", "fld"):
+                cur += "".join(t.text or "" for t in el.iter("{%s}t" % NS["a"]))
+                rpr = el.find("a:rPr", NS)
+                if rpr is not None and rpr.get("sz"):
+                    size = int(rpr.get("sz")) / 100
+                bold = bold or (rpr is not None and rpr.get("b") == "1")
+        out.append((size, bold, cur))
+    return [o for o in out if o[2].strip()]
+
+
+def _unbreak_cell(tc) -> None:
+    for p in tc.findall("a:txBody/a:p", NS):
+        for br in p.findall("a:br", NS):
+            prev = br.getprevious()
+            run = etree.Element("{%s}r" % NS["a"])
+            rpr = prev.find("a:rPr", NS) if prev is not None and etree.QName(prev).localname == "r" else None
+            if rpr is not None:
+                run.append(copy.deepcopy(rpr))
+            etree.SubElement(run, "{%s}t" % NS["a"]).text = " "
+            br.addprevious(run)
+            p.remove(br)
+
+
+def _cells_by_col(tbl):
+    cols = len(tbl.findall("a:tblGrid/a:gridCol", NS))
+    by = {j: [] for j in range(cols)}
+    for tr in tbl.findall("a:tr", NS):
+        for j, tc in enumerate(tr.findall("a:tc", NS)):
+            if j < cols:
+                by[j].append(tc)
+    return by
+
+
+def _stranded_need(tc, w: float) -> float | None:
+    """Extra column width (pt) that pulls a stranded last word back, or None when none is stranded."""
+    paras = _cell_words(tc)
+    if not paras:
+        return None
+    font = _font_for(tc)
+    ml, mr, _, _ = _cell_margins(tc)
+    avail = (w - ml - mr) * WRAP_FIT
+    need = None
+    for s, b, words in paras:
+        if tc.find(".//a:br", NS) is None:    # PowerPoint wraps it; measured glyphs match its own widths
+            ls = _wrap_widths(words, s, b, font, avail / WRAP_FIT)
+        else:
+            ls = _wrap_widths(words, s, b, font, avail)
+        lone = _wrap_widths(words[-1:], s, b, font, 1e9)[0] if words else 0.0
+        if len(ls) >= 2 and ls[-1] <= lone + 0.01 and ls[-1] < ORPHAN_RATIO * avail:   # one word alone
+            fit = _min_avail([(s, b, words)], font, sum(ls) * 2, lambda _i, n=len(ls) - 1: n)
+            need = max(need or 0.0, fit / WRAP_FIT - avail / WRAP_FIT)
+    return need
+
+
+def _keep_lines_width(tcs, w: float) -> float:
+    """Narrowest column width at which no cell of the column gains a line."""
+    best = 0.0
+    for tc in tcs:
+        paras = _cell_words(tc)
+        if not paras:
+            continue
+        font = _font_for(tc)
+        ml, mr, _, _ = _cell_margins(tc)
+        avail = (w - ml - mr) * WRAP_FIT
+        counts = [len(_wrap_widths(wd, s, b, font, avail)) for s, b, wd in paras]
+        best = max(best, _min_avail(paras, font, avail, lambda i: counts[i]) / WRAP_FIT + ml + mr)
+    return best
+
+
+def _widen_for_orphans(tbl) -> str | None:
+    """Widen a column whose cell strands one word, from columns that keep their line counts. A group of
+    equal wide columns gives up width equally, so CB21's even columns stay even."""
+    if _merged(tbl):
+        return None
+    grid = tbl.findall("a:tblGrid/a:gridCol", NS)
+    cols = [int(c.get("w")) / PT for c in grid]
+    if len(cols) < 2:
+        return None
+    by = _cells_by_col(tbl)
+    top = max(cols)
+    equal = [j for j, w in enumerate(cols) if abs(w - top) <= EQ_TOL_PT]
+    changed = []
+    for j in range(len(cols)):
+        if j in equal and len(equal) >= 2:
+            continue                             # equal columns stay equal; the exporter balances lines
+        need = max((n for n in (_stranded_need(tc, cols[j]) for tc in by[j]) if n), default=None)
+        if not need or need > ORPHAN_GROW_MAX * cols[j]:
+            continue
+        need += 1.0
+        slack = {k: cols[k] - _keep_lines_width(by[k], cols[k]) for k in range(len(cols)) if k != j}
+        donors = [k for k in equal if k != j] if len(equal) >= 2 else []
+        if donors and all(slack[k] >= need / len(donors) for k in donors):
+            take = {k: need / len(donors) for k in donors}
+        else:
+            k = max(slack, key=slack.get)
+            if slack[k] < need:
+                continue
+            take = {k: need}
+        cols[j] += need
+        for k, d in take.items():
+            cols[k] -= d
+        changed.append(j)
+    if not changed:
+        return None
+    emu = [int(round(w * PT)) for w in cols]
+    emu[-1] += sum(int(c.get("w")) for c in grid) - sum(emu)
+    for c, w in zip(grid, emu):
+        c.set("w", str(w))
+    # explicit balanced breaks were set for the old widths: drop them where a column changed and a
+    # line no longer fits, or where the column grew (PowerPoint now fits more on a line)
+    by = _cells_by_col(tbl)
+    for k in range(len(cols)):
+        if k in changed:
+            _unbreak(tbl, {k})
+            continue
+        for tc in by[k]:
+            if tc.find(".//a:br", NS) is None:
+                continue
+            font = _font_for(tc)
+            ml, mr, _, _ = _cell_margins(tc)
+            avail = (cols[k] - ml - mr) * WRAP_FIT
+            if any(len(_wrap_widths([seg], s_, b_, font, avail)) > 1 for s_, b_, seg in _br_segments(tc)):
+                _unbreak_cell(tc)
+    return f"낱말 하나가 줄로 떨어지던 {len(changed)}열 넓힘"
+
+
+def layout_tables(root) -> list[str]:
+    """CB21 fix at export: even columns, even body rows, body alignment by column. Tables with merged
+    cells keep their grid (alignment still applies). Returns a note per table changed."""
+    notes = []
+    for gf, tbl in list(_table_frames(root)):
+        done = []
+        if not _merged(tbl):
+            for step in (_even_columns, _widen_for_orphans, _even_rows):
+                note = step(tbl)
+                tbl = gf.find(".//a:tbl", NS)
+                if note:
+                    done.append(note)
+        k = align_table(tbl)
+        if k:
+            done.append(f"본문 정렬 {k}문단(짧은 열 가운데·서술 열 왼쪽)")
+        if done:
+            notes.append(f"표 {_frame_name(gf)}: " + " · ".join(done))
+    return notes
+
+
+def table_layout_check(root, page: int) -> list[dict]:
+    """CB21: what layout_tables would still change — uneven rows/columns that could be even, or body
+    alignment off the column rule."""
+    out = []
+    for gf, tbl in list(_table_frames(root)):
+        probe = copy.deepcopy(gf)
+        t2 = probe.find(".//a:tbl", NS)
+        issues = []
+        if not _merged(t2):
+            for step, what in ((_even_columns, "열 폭이 다름(같게 맞출 수 있음)"),
+                               (_widen_for_orphans, "낱말 하나가 줄로 떨어짐(옆 열 여유로 넓힐 수 있음)"),
+                               (_even_rows, "본문 행 높이가 다름(같게 맞출 수 있음)")):
+                if step(t2):
+                    issues.append(what)
+                t2 = probe.find(".//a:tbl", NS)
+        k = align_table(copy.deepcopy(tbl))
+        if k:
+            issues.append(f"본문 {k}문단 정렬이 규칙과 다름(같은 1~2줄 열은 가운데, 서술 열은 왼쪽)")
+        if issues:
+            out.append({"code": "CB21", "page": page, "fill": None,
+                        "msg": f"{_frame_name(gf)}: " + " · ".join(issues) + " — 내보내기가 맞춥니다(pptx_fill_check.fit_pptx)"})
+    return out
+
+
 def fit_tables_xml(xml: bytes) -> tuple[bytes, list[str]]:
-    """fit_tables and center_equations on one slide part; the bytes come back unchanged when nothing
-    needed fitting."""
+    """layout_tables, fit_tables and center_equations on one slide part; the bytes come back unchanged
+    when nothing needed fitting."""
     root = etree.fromstring(xml)
-    notes = fit_tables(root) + center_equations(root)
+    notes = layout_tables(root) + fit_tables(root) + center_equations(root)
     return (etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True) if notes else xml), notes
 
 
@@ -1352,6 +1810,111 @@ def wording(root, page: int) -> list[dict]:
     return out
 
 
+# ---- CB22 (2026-12-10 user): "글자 폰트 크기 키우는건 거버닝 메시지와 전체 본문보다 너무 커지면 안됨".
+# Body text grown to fill a box (15 pt cards on an 11 pt deck, next to a 16.5 pt governing line) reads as
+# padding. Multi-line body text stays at or under min(governing, deck body size + BODY_GROW_PT); fill
+# comes from line spacing, box height or a table instead. fix_family never steps past the same cap.
+BODY_GROW_PT = 2.0
+
+
+def _runs_pt(el) -> list[tuple[float, int]]:
+    """(size pt, characters) per run under `el`."""
+    out = []
+    for r in el.iter("{%s}r" % NS["a"]):
+        t = "".join(x.text or "" for x in r.iter("{%s}t" % NS["a"])).strip()
+        rpr = r.find("a:rPr", NS)
+        if t and rpr is not None and rpr.get("sz"):
+            out.append((int(rpr.get("sz")) / 100, len(t)))
+    return out
+
+
+def governing_shape(root, sw: float, sh: float):
+    """The governing line: the topmost wide one-paragraph text under the page title (top 30 %, ≥ 60 %
+    of the slide width, below the title band). None when the page has none (cover, divider)."""
+    best = None
+    for sp in root.iter("{%s}sp" % NS["p"]):
+        g = _xfrm(sp)
+        paras = [p for p in sp.findall("p:txBody/a:p", NS) if "".join(t.text or "" for t in p.iter("{%s}t" % NS["a"])).strip()]
+        if g is None or len(paras) != 1 or not _runs_pt(sp):
+            continue
+        x, y, w, h = g
+        if (0.08 * sh <= y <= 0.3 * sh and w >= 0.6 * sw and max(s for s, _ in _runs_pt(sp)) <= 24
+                and (best is None or y < best[0])):      # a cover title (36 pt) is not a governing line
+            best = (y, sp)
+    return best[1] if best else None
+
+
+def _gov_pt(root, sw, sh) -> float | None:
+    gov = governing_shape(root, sw, sh)
+    return max(s for s, _ in _runs_pt(gov)) if gov is not None else None
+
+
+def _body_els(root, sw, sh):
+    """(element, lines, largest size pt) for body text under the governing line: shapes and table cells."""
+    gov = governing_shape(root, sw, sh)
+    if gov is None:
+        return
+    gy = _xfrm(gov)[1]
+    for sp in root.iter("{%s}sp" % NS["p"]):
+        g = _xfrm(sp)
+        if sp is gov or g is None or g[1] <= gy or not _runs_pt(sp):
+            continue
+        bp = _q(sp, "p:txBody/a:bodyPr")
+        ins = sum(int(bp.get(k, 91440)) / PT for k in ("lIns", "rIns")) if bp is not None else 14.4
+        n = _block([_para(p, max(1.0, g[2] - ins) * WRAP_SLACK) for p in sp.findall("p:txBody/a:p", NS)])[0]
+        yield sp, n, max(s for s, _ in _runs_pt(sp))
+    for gf in root.iter("{%s}graphicFrame" % NS["p"]):
+        tbl = gf.find(".//a:tbl", NS)
+        if tbl is None:
+            continue
+        cols = [int(c.get("w")) / PT for c in tbl.findall("a:tblGrid/a:gridCol", NS)]
+        for tr in tbl.findall("a:tr", NS):
+            ci = 0
+            for tc in tr.findall("a:tc", NS):
+                w = sum(cols[ci:ci + int(tc.get("gridSpan", "1"))])
+                ci += 1
+                if _runs_pt(tc):
+                    yield tc, _cell_lines(tc, w), max(s for s, _ in _runs_pt(tc))
+
+
+def deck_body_pt(slides, sw: float, sh: float) -> float | None:
+    """The deck's body size: the median size of body text by characters, over every slide (a median,
+    so a run of grown cards does not move the reference it is measured against)."""
+    count: dict[float, int] = {}
+    for root in slides:
+        for el, _, _ in _body_els(root, sw, sh):
+            for s, n in _runs_pt(el):
+                if s >= 10:                  # sources and footnotes do not set the body size
+                    count[s] = count.get(s, 0) + n
+    half, run = sum(count.values()) / 2, 0
+    for s in sorted(count, reverse=True):
+        run += count[s]
+        if run >= half:
+            return s
+    return None
+
+
+def size_cap(root, sw: float, sh: float, body: float | None) -> float | None:
+    gov = _gov_pt(root, sw, sh)
+    caps = [c for c in (gov, body + BODY_GROW_PT if body else None) if c]
+    return min(caps) if caps else None
+
+
+def oversize_check(root, sw: float, sh: float, page: int, body: float | None) -> list[dict]:
+    """CB22: multi-line body text larger than the governing line or the deck body size + 2 pt."""
+    cap = size_cap(root, sw, sh, body)
+    if cap is None:
+        return []
+    big = [(n, s) for _, n, s in _body_els(root, sw, sh) if n >= 2 and s > cap + 0.01]
+    if not big:
+        return []
+    top = max(s for _, s in big)
+    gov = _gov_pt(root, sw, sh)
+    return [{"code": "CB22", "page": page, "fill": None,
+             "msg": f"여러 줄 본문 {len(big)}곳이 {top:g}pt — 거버닝 {gov:g}pt·전체 본문 {body:g}pt보다 커짐"
+                    f"(상한 {cap:g}pt). 글자를 키우지 말고 줄간격·상자 높이·표로 채우세요"}]
+
+
 def check(path: Path, pages: str | None = None) -> list[dict]:
     z = zipfile.ZipFile(path)
     pres = etree.fromstring(z.read("ppt/presentation.xml"))
@@ -1363,17 +1926,20 @@ def check(path: Path, pages: str | None = None) -> list[dict]:
              for s in pres.findall("p:sldIdLst/p:sldId", NS)]
     keep = _pages(pages, len(order))
     out = []
-    for i, t in enumerate(order, 1):
+    names = ["ppt/" + t.lstrip("/").replace("ppt/", "", 1) if not t.startswith("ppt/") else t for t in order]
+    roots = [etree.fromstring(z.read(n)) for n in names]
+    body = deck_body_pt(roots, sw, sh)
+    for i, (name, root) in enumerate(zip(names, roots), 1):
         if i not in keep:
             continue
-        name = "ppt/" + t.lstrip("/").replace("ppt/", "", 1) if not t.startswith("ppt/") else t
-        root = etree.fromstring(z.read(name))
         out.extend(check_slide(root, sw, sh, i))
         out.extend(heading_in_body(root, sw, sh, i))
         out.extend(overlap_check(root, sw, sh, i))
         out.extend(equation_gaps(root, i))
         out.extend(point_steps(root, i))
         out.extend(table_centring(root, i))
+        out.extend(table_layout_check(root, i))
+        out.extend(oversize_check(root, sw, sh, i, body))
         out.extend(inset_balance(root, i))
         out.extend(wording(root, i))
         for f in hidden_text(root, z, name):
@@ -1389,7 +1955,9 @@ LEVEL = {"CB08": "ERROR", "CB09": "ERROR", "CB10": "WARN", "CB11": "ERROR", "CB1
          "CB16": "ERROR",  # 2026-12-08 user: 내용이 많아지면 표·글이 늘어나 아래 개체와 겹침
          "CB17": "ERROR",  # 2026-12-08 user: 수식이 틀 위에 붙고 아래만 빔
          # 2026-12-10 user: AI가 만든 티 — 0.1pt 단위 글자 크기, 셀 세로 정렬 안 됨, 좌우 여백 다름, 순우리말·비업무 어투
-         "CB18": "ERROR", "CB19": "ERROR", "CB20": "ERROR", "W01": "ERROR"}
+         "CB18": "ERROR", "CB19": "ERROR", "CB20": "ERROR", "W01": "ERROR",
+         # 2026-12-10 user: 표 행·열 간격 동일, 짧은 열 가운데·서술 열 왼쪽; 글자 키우기는 거버닝·본문 이하
+         "CB21": "ERROR", "CB22": "ERROR"}
 
 
 def level_of(f: dict) -> str:
