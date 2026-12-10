@@ -37,7 +37,7 @@ from .utils import (
     combine_opacity, parse_hex_color, parse_svg_color,
     resolve_url_id, get_effective_filter_id,
     parse_inline_style, parse_font_family, estimate_text_width,
-    detect_text_lang, font_px_to_hpt, resolve_text_run_fonts,
+    detect_text_lang, font_px_to_hpt, snap_hpt, resolve_text_run_fonts,
     matrix_multiply, parse_transform_matrix, transform_point, _xml_escape,
 )
 from .styles import (
@@ -2610,14 +2610,14 @@ def convert_text(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | None:
 
     if paragraph_runs is not None:
         # SVG dy(px) -> hundredths-of-a-point: dy_pt = dy_px * 0.75, then x100.
-        line_spc_val = round(line_height_px * FONT_PX_TO_HUNDREDTHS_PT)
+        line_spc_val = snap_hpt(line_height_px * FONT_PX_TO_HUNDREDTHS_PT)  # 0.5pt steps
         ln_spc_xml = f'<a:lnSpc><a:spcPts val="{line_spc_val}"/></a:lnSpc>'
         paragraph_xml_chunks = []
         for line, extra_px, bullet in zip(paragraph_runs, paragraph_space_before, paragraph_bullets):
             spc_bef_xml = ''
             if extra_px > 0:
-                spc_bef_val = round(extra_px * FONT_PX_TO_HUNDREDTHS_PT)
-                spc_bef_xml = f'<a:spcBef><a:spcPts val="{spc_bef_val}"/></a:spcBef>'
+                spc_bef_val = snap_hpt(extra_px * FONT_PX_TO_HUNDREDTHS_PT)
+                spc_bef_xml = '' if spc_bef_val <= 0 else f'<a:spcBef><a:spcPts val="{spc_bef_val}"/></a:spcBef>'
             runs_inner = '\n'.join(_build_run_xml(r, fonts, ctx, text_effect_xml) for r in line)
             p_pr_xml = _paragraph_pr_xml(
                 algn=algn,

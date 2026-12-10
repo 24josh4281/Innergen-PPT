@@ -10,7 +10,7 @@ from xml.etree import ElementTree as ET
 
 from ..drawingml.context import ConvertContext, ShapeResult
 from ..drawingml.theme_colors import ThemeColorSpec, color_node_xml
-from ..drawingml.utils import _xml_escape, detect_text_lang, font_px_to_hpt
+from ..drawingml.utils import _xml_escape, detect_text_lang, font_px_to_hpt, snap_inset_emu, UNIFORM_INSET_EMU
 from .chart_style import _font_face_xml
 from .marker_common import (
     TABLE_URI,
@@ -615,6 +615,22 @@ def _table_padding_value(
     cell_data: dict[str, Any],
     style: dict[str, Any],
     side: str,
+) -> int:
+    """One margin for all four sides of a cell: the smallest authored side, else 0.1cm.
+
+    2026-12-10 user: "상하좌우 여백이 일치하면서 여백이 별로 없는 것이 좋음" — a cell with
+    0.2cm sides and 0.1cm top/bottom (or left ≠ right) reads as machine-made.
+    """
+    del side
+    values = [v for v in (_authored_padding(cell_data, style, s) for s in ("left", "right", "top", "bottom"))
+              if v is not None]
+    return min(values) if values else UNIFORM_INSET_EMU
+
+
+def _authored_padding(
+    cell_data: dict[str, Any],
+    style: dict[str, Any],
+    side: str,
 ) -> int | None:
     side_keys = {
         "left": ("left", "l", "padding_left", "paddingLeft"),
@@ -642,7 +658,8 @@ def _table_padding_value(
     if value is None:
         return None
     pixels = max(_number(value, f"table {side} padding"), 0.0)
-    return _powerpoint_emu(pixels, f"table {side} padding")
+    # 0.05cm steps: PowerPoint shows cell margins in cm, and 0.16cm / 0.03cm read as machine-made.
+    return snap_inset_emu(_powerpoint_emu(pixels, f"table {side} padding"))
 
 
 def _table_padding_attrs(cell_data: dict[str, Any], style: dict[str, Any]) -> str:
@@ -1261,10 +1278,10 @@ def _build_native_table(elem: ET.Element, ctx: ConvertContext, payload: dict[str
                         f"<a:p>{paragraph_props}{text_run_xml}</a:p>"
                     )
                 paragraphs_xml = "".join(paragraph_parts)
-            anchor_keys = {"valign", "vertical_align"}
-            anchor_attr = ""
-            if not preserve_source_style or anchor_keys.intersection(cell_data) or anchor_keys.intersection(style):
-                anchor_attr = f' anchor="{_table_anchor(cell_data, style)}"'
+            # Every cell names its vertical anchor (middle unless the cell or style says
+            # otherwise), source-style tables included: PowerPoint's own default is top,
+            # which leaves text stuck to the row's upper border (2026-12-10 user rule).
+            anchor_attr = f' anchor="{_table_anchor(cell_data, style)}"'
             tc_pr_attrs = f'{anchor_attr}{_table_padding_attrs(cell_data, style)}'
             border_xml = _table_border_xml(
                 cell_data,

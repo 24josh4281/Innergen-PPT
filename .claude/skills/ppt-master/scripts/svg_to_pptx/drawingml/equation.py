@@ -24,6 +24,7 @@ from omml_math import (
 
 from .context import ConvertContext, ShapeResult
 from .utils import (
+    snap_hpt,
     _get_attr, _xml_escape, ctx_x, ctx_y, parse_font_family, parse_hex_color,
     parse_svg_length, px_to_emu, svg_length_x, svg_length_y,
 )
@@ -78,7 +79,7 @@ def convert_equation(elem: ET.Element, ctx: ConvertContext) -> ShapeResult:
     else:
         left, align = x, 'l'
 
-    size_pt = font_px / PX_PER_PT
+    size_pt = snap_hpt(font_px / PX_PER_PT * 100) / 100  # 0.5pt steps
     rpr = pptx_rpr(size_pt, color=color, ea_font=ea_font, bold=bold)
     end_rpr = f'<a:endParaRPr lang="en-US" sz="{int(round(size_pt * 100))}" dirty="0"/>'
     xfrm = (

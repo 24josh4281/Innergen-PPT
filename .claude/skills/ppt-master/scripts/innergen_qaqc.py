@@ -994,6 +994,9 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                   "CB15": "ERROR",  # 2026-12-07 사용자: 제목·본문을 한 도형에 넣어 가운데로 몰림 → 제목 도형 + 본문 도형
                   "CB16": "ERROR",  # 2026-12-08 사용자: 내용이 많아지면 표·글이 늘어나 아래 개체와 겹침(PPTX)
                   "CB17": "ERROR",  # 2026-12-08 사용자: 수식이 틀 위에 붙고 아래만 빔(PPTX)
+                  # 2026-12-10 사용자: AI가 만든 티 — 0.5pt 아닌 글자 크기·줄간격(CB18), 표 셀 세로 가운데 아님(CB19),
+                  # 개체 좌우 안쪽 여백 다름·0.05cm 아님(CB20). 모두 최신 내보내기 PPTX에서 잰다.
+                  "CB18": "ERROR", "CB19": "ERROR", "CB20": "ERROR",
                   **lb.get("levels", {})}
         try:
             import content_balance_check as cb
@@ -1028,16 +1031,37 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
             deck = max(decks, key=lambda d: d.stat().st_mtime)
             newest_svg = max((p.path.stat().st_mtime for p in pages), default=0.0)
             if deck.stat().st_mtime + 1 < newest_svg:
-                rep.add("WARN", "CB16", 0, f"{deck.name}이 SVG보다 오래되어 넘침·겹침·수식 여백(CB16·CB17) 검사를 건너뜀 — 내보낸 뒤 다시 실행")
+                rep.add("WARN", "CB16", 0, f"{deck.name}이 SVG보다 오래되어 넘침·겹침·수식 여백·0.5pt·셀 정렬·안쪽 여백(CB16–CB20) 검사를 건너뜀 — 내보낸 뒤 다시 실행")
             else:
                 try:
                     import pptx_fill_check
-                    found = [f for f in pptx_fill_check.check(deck) if f["code"] in ("CB16", "CB17")]
+                    found = [f for f in pptx_fill_check.check(deck) if f["code"] in ("CB16", "CB17", "CB18", "CB19", "CB20")]
                 except Exception as exc:  # noqa: BLE001
                     rep.add("WARN", "CB16", 0, f"PPTX 넘침·겹침 검사 실패({deck.name}): {exc}")
                 else:
                     for f in found:
                         rep.add(levels.get(f["code"], "ERROR"), f["code"], f["page"], f"[{deck.name}] {f['msg']}")
+
+    # ---- W01 (2026-12-10 사용자): 순우리말 직역('주고받기'·'칸')과 비업무 어투('~해요'·'여러분'·이모지)는
+    # AI가 만든 티가 난다. 단어 목록은 business-wording-v38.json, 같은 검사를 pptx_fill_check가 PPTX에도 한다.
+    try:
+        import business_wording as bw
+    except Exception:  # noqa: BLE001 - a bundle without the lexicon still runs the other gates
+        bw = None
+    for p in (pages if bw else []):
+        exempt: set[int] = set()
+        for el in p.root.iter():
+            if el.get("data-wording-exempt"):
+                exempt.update(id(d) for d in el.iter())
+        chunks = [t["text"] for t in p.texts if id(t["el"]) not in exempt]
+        for tbl in _native_parts(p)[1]:
+            chunks.extend(bw.strings(tbl))
+        seen_words: set[str] = set()
+        for hit in (h for c in chunks for h in bw.find(c)):
+            if hit["word"] in seen_words:
+                continue
+            seen_words.add(hit["word"])
+            rep.add(hit["level"], "W01", p.index, bw.message(hit))
 
     # ---- M: editable equations (v30). Formulas must be data-pptx-equation
     # carriers so they export as native OMML; reduction decks are strict.

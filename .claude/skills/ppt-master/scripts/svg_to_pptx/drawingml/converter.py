@@ -30,7 +30,7 @@ from .context import ConvertContext, ShapeResult
 from .theme_colors import ThemeColorSpec
 from .theme_fonts import ThemeFontSpec
 from .utils import (
-    SVG_NS, EMU_PER_PX,
+    SVG_NS, EMU_PER_PX, INSET_STEP_EMU, UNIFORM_INSET_EMU, snap_inset_emu,
     _extract_inheritable_styles, _f, _get_attr, parse_transform_matrix, resolve_url_id,
     parse_svg_length,
 )
@@ -316,6 +316,29 @@ def _text_shape_box(shape: ET.Element) -> tuple[float, float, float, float] | No
     return num('cx') - rx, num('cy') - ry, 2 * rx, 2 * ry
 
 
+_LEADING_SHIFT = 0.6  # measured 2026-12-09 on PowerPoint renders (10–13 pt, 1.4–1.8x spacing)
+
+
+def _ctr_leading_inset(txbody: str, box_h_px: float) -> int:
+    """Bottom inset (EMU) that re-centres centre-anchored text with exact line spacing.
+
+    PowerPoint puts all of an exact line pitch's extra leading above each line, so
+    centred text sits low: a wide gap above the first line, the last line near the
+    bottom (2026-12-09 user: "제목과 본문 사이 여백과 본문과 끝 사이 여백이 동일하게").
+    A bottom inset lifts the centred block by half its size; the measured lift needed
+    is about 0.6 x (pitch - 1.2 x font size), applied here as the inset.
+    """
+    pitch = re.search(r'<a:lnSpc><a:spcPts val="(\d+)"', txbody)
+    size = re.search(r'<a:rPr\b[^>]*\bsz="(\d+)"', txbody)
+    if not pitch or not size:
+        return 0
+    extra_pt = (int(pitch.group(1)) - 1.2 * int(size.group(1))) / 100
+    if extra_pt <= 0:
+        return 0
+    inset_pt = min(_LEADING_SHIFT * extra_pt, box_h_px * 0.75 * 0.25)
+    return round(inset_pt * 12700)
+
+
 def _convert_text_shape(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | None:
     """Merge one geometry child and one text child into a single p:sp, or None."""
     children = [c for c in elem if _local_tag(c) not in {'title', 'desc', 'metadata'}]
@@ -330,15 +353,16 @@ def _convert_text_shape(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | 
     x, _, w, _ = box
     anchor = (text.get('text-anchor') or 'start').strip()
     tx = float(text.get('x') or x)
-    # The anchored side keeps the authored inset; the free side gets a small one
-    # so PowerPoint's font metrics never force a wrap the SVG did not have.
+    # Left and right insets are equal (2026-12-10 user rule: "개체와 텍스트칸 간격 동일"):
+    # the anchored side keeps the authored inset and the free side mirrors it. A
+    # line wider than the mirrored frame narrows both sides equally (below).
     if anchor == 'middle':
-        left = right = 2.0
+        side = 2.0
     elif anchor == 'end':
-        left, right = 2.0, max(0.0, x + w - tx)
+        side = max(0.0, x + w - tx)
     else:
-        left, right = max(0.0, tx - x), 2.0
-    left, right = min(left, w * 0.6), min(right, w * 0.6)
+        side = max(0.0, tx - x)
+    left = right = min(side, w * 0.3)
     if _local_tag(shape) not in {'circle', 'ellipse'}:
         # The shape's free width lets the text converter join premature wraps and
         # even out a dangling last word (2026-12-07 user rule). For a centred label
@@ -366,12 +390,24 @@ def _convert_text_shape(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | 
             t_ins = max(0, int(off.group(1)) - int(shape_off.group(1)))
         v_anchor = 't'
     v_anchor = v_anchor if v_anchor in {'t', 'ctr', 'b'} else 'ctr'
-    l_ins, r_ins = round(left * _PX_EMU), round(right * _PX_EMU)
+    # One small inset on all four sides (2026-12-10 user: "상하좌우 여백이 일치하면서 여백이
+    # 별로 없는 것"): 0.1cm, not the authored text offset. Line breaks still follow the
+    # authored width (WRAP_FRAME_ATTR above), so a line only risks wrapping when the
+    # authored offset was itself under 0.1cm; then both sides drop to that offset.
+    side_emu = UNIFORM_INSET_EMU
+    if anchor != 'middle' and left * _PX_EMU < UNIFORM_INSET_EMU:
+        side_emu = int(left * _PX_EMU // INSET_STEP_EMU) * INSET_STEP_EMU
+    l_ins = r_ins = side_emu
+    # 'pos' keeps the authored top gap (text below a header drawn in the same card).
+    t_ins = snap_inset_emu(t_ins) if t_ins else UNIFORM_INSET_EMU
     # An ellipse's text area is its inscribed rectangle (~70% of the box), so a
     # short label such as "10" in a number dot would wrap; keep circle text unwrapped.
     wrap_mode = 'none' if _local_tag(shape) in {'circle', 'ellipse'} else 'square'
+    # Centre-anchored text with exact line spacing sits low in PowerPoint; the bottom inset
+    # adds the measured lift (2026-12-09) so the margins look equal, not just read equal.
+    b_ins = UNIFORM_INSET_EMU + (snap_inset_emu(_ctr_leading_inset(body.group(0), box[3])) if v_anchor == 'ctr' else 0)
     body_pr = (
-        f'<a:bodyPr wrap="{wrap_mode}" lIns="{l_ins}" tIns="{t_ins}" rIns="{r_ins}" bIns="0" '
+        f'<a:bodyPr wrap="{wrap_mode}" lIns="{l_ins}" tIns="{t_ins}" rIns="{r_ins}" bIns="{b_ins}" '
         f'anchor="{v_anchor}" anchorCtr="0"><a:noAutofit/></a:bodyPr>'
     )
     txbody = re.sub(r'<a:bodyPr\b[^>]*?(?:/>|>.*?</a:bodyPr>)', body_pr, body.group(0), count=1, flags=re.S)

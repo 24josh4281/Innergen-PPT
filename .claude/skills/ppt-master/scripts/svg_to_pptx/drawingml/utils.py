@@ -170,9 +170,30 @@ def px_to_emu(px: float) -> int:
     return round(px * EMU_PER_PX)
 
 
+POINT_STEP_HPT = 50      # font sizes and line pitches in whole 0.5pt steps
+INSET_STEP_EMU = 18000   # text-frame and cell insets in whole 0.05cm steps
+# One small inset on all four sides of a text-in-shape and a table cell (2026-12-10 user:
+# "상하좌우 여백이 일치하면서 여백이 별로 없는 것이 좋음").
+UNIFORM_INSET_EMU = 36000  # 0.1cm
+
+
+def snap_hpt(value_hpt: float) -> int:
+    """Round hundredths-of-a-point to a 0.5pt step; a tie goes down so text never grows.
+
+    2026-12-10 user rule: sizes such as 8.2pt, 10.1pt or line spacing "exactly 20.25pt"
+    show in PowerPoint's font box and paragraph dialog and read as machine-made.
+    """
+    return int(math.ceil(value_hpt / POINT_STEP_HPT - 0.5)) * POINT_STEP_HPT
+
+
+def snap_inset_emu(value_emu: float) -> int:
+    """Round an inset to a 0.05cm step (PowerPoint shows insets in cm, e.g. 0.32cm → 0.30cm)."""
+    return max(0, int(math.ceil(value_emu / INSET_STEP_EMU - 0.5)) * INSET_STEP_EMU)
+
+
 def font_px_to_hpt(font_size_px: float) -> int:
-    """Convert SVG px to DrawingML hundredths-of-a-point at 0.1pt precision."""
-    return int(round(font_size_px * FONT_PX_TO_HUNDREDTHS_PT / 10.0)) * 10
+    """Convert SVG px to DrawingML hundredths-of-a-point in 0.5pt steps (17.33px → 13pt)."""
+    return max(POINT_STEP_HPT, snap_hpt(font_size_px * FONT_PX_TO_HUNDREDTHS_PT))
 
 
 def _f(val: str | None, default: float = 0.0) -> float:

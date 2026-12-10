@@ -29,12 +29,20 @@ PowerPoint can be checked without its SVG source:
        table that grows into another shape, box text more than 3 pt outside its box, or a
        text line over another text or shape is reported. `--fix` (and fit_pptx(), run by
        svg_to_pptx and office_equations.inject_pptx) fits rows inside the table frame,
-       lowering cell top/bottom margins in 0.2 pt steps down to 1.8 pt when needed.
+       lowering cell top/bottom margins in 0.05 cm steps down to 0.05 cm when needed.
   CB17 수식 상하 여백 (ERROR, 2026-12-08 user) — an Office Math box alone in its filled
        frame sits with unequal space above and below (|above − below| > max(2.5 pt, 8% of
        the frame)); ink heights measured on 26 PowerPoint equations. `--fix` and fit_pptx()
        anchor the box at its centre and centre it in the frame; svg_to_pptx now writes
        equation boxes with anchor="ctr".
+  CB18 0.5pt 단위 (ERROR, 2026-12-10 user) — a font size, line pitch or paragraph space that
+       is not a whole 0.5 pt (10.3pt, 13.1pt). svg_to_pptx now rounds all of them to 0.5 pt.
+  CB19 표 셀 세로 가운데 (ERROR, 2026-12-10 user) — a table cell without anchor="ctr"
+       (no anchor = PowerPoint top). svg_to_pptx writes anchor on every cell.
+  CB20 안쪽 여백 (ERROR, 2026-12-10 user) — a filled text shape whose left and right insets
+       differ, whose insets are off the 0.05 cm grid, or that differs from same-size boxes.
+  W01  비즈니스 어투 (ERROR/WARN per word, 2026-12-10 user) — pure-Korean coinages and chatty
+       tone from docs/styles/innergen/business-wording-v38.json (business_wording.py).
 
 Fill = Σ(lines × line pitch + space before) ÷ (height − top/bottom inset).
 Lines are estimated from the box width (Hangul ≈ 0.93 em, Latin ≈ 0.5 em);
@@ -45,7 +53,7 @@ content_balance_check.py so the SVG gate and this check agree.
 Usage:
     python3 scripts/pptx_fill_check.py deck.pptx [--pages 3,5-9] [--json out.json] [--strict]
 
-`--strict` exits 1 when an ERROR (CB08, CB09, CB11, CB12, CB14, CB15, CB16, CB17) is left (use it as an export gate).
+`--strict` exits 1 when an ERROR (CB08, CB09, CB11, CB12, CB14–CB20, W01 ERROR words) is left (use it as an export gate).
 `--codes CB14` limits the check, `--fix` and `--strict` to the listed codes.
 
 Dependencies: lxml
@@ -54,6 +62,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import posixpath
 import re
 import sys
@@ -420,7 +429,7 @@ def _retype(tb, f: float, pct: int | None) -> None:
         ppr.insert(0, ln)                    # lnSpc comes first in CT_TextParagraphProperties
         bef = _q(ppr, "a:spcBef/a:spcPts")
         if bef is not None:
-            bef.set("val", str(int(round(int(bef.get("val")) * f))))
+            bef.set("val", str(int(round(int(bef.get("val")) * f / 50.0)) * 50))   # 0.5 pt steps
 
 
 def _measure(rec: dict, f: float, pct: int | None) -> tuple[float, int]:
@@ -812,7 +821,8 @@ INK_W_SLACK = 1.04              # drawn width ≈ estimate ÷ 1.04 (Plex titles 
 TEXT_X_TOL = 3.0                # pt; estimated line widths run wide, so side overlaps need more
 BOX_OUT_TOL = 3.0               # pt of ink past the box edge before it reads as spilling out
 THIN = 4.0                      # pt; accent bars and divider rules beside text are not obstacles
-CELL_MIN_MARGIN = 1.8           # pt; --fix lowers cell top/bottom margins to this before giving up
+INSET_STEP = 18000 / PT          # pt in one 0.05 cm step; margins stay on this grid (2026-12-10 user)
+CELL_MIN_MARGIN = INSET_STEP     # pt; --fix lowers cell top/bottom margins to 0.05 cm before giving up
 WRAP_SLACK = 1.08               # PowerPoint glyphs run a little narrower than the estimate: a line up to
                                 # 8% over the width still fits, as in the table exporter (_CELL_FITS_ONE_LINE)
 
@@ -1052,7 +1062,7 @@ def overlap_check(root, sw: float, sh: float, page: int) -> list[dict]:
 def fit_tables(root) -> list[str]:
     """CB16 fix: give each grown row the height its text needs, taken from rows with room, so the
     table keeps its laid-out frame. When the frame is too small for every row, cell top/bottom
-    margins come down in 0.2 pt steps (not below CELL_MIN_MARGIN) until it fits. Returns a note per
+    margins come down in 0.05 cm steps (not below CELL_MIN_MARGIN) until it fits. Returns a note per
     table changed."""
     notes = []
     for gf in root.iter("{%s}graphicFrame" % NS["p"]):
@@ -1071,7 +1081,7 @@ def fit_tables(root) -> list[str]:
             cur = max((v for tc in tbl.iter("{%s}tc" % NS["a"]) for v in _cell_margins(tc)[2:]), default=3.6)
             m = cur
             while m > CELL_MIN_MARGIN + 1e-6 and sum(need) > frame:
-                m = max(CELL_MIN_MARGIN, round(m - 0.2, 2))
+                m = max(CELL_MIN_MARGIN, (math.ceil(m / INSET_STEP - 1e-6) - 1) * INSET_STEP)
                 need = _need_only(tbl, m)
             for tc in tbl.iter("{%s}tc" % NS["a"]):
                 pr = _q(tc, "a:tcPr")
@@ -1079,8 +1089,8 @@ def fit_tables(root) -> list[str]:
                     pr = etree.SubElement(tc, "{%s}tcPr" % NS["a"])
                 for k in ("marT", "marB"):
                     if _ins(pr, k, 3.6) > m + 1e-6:
-                        pr.set(k, str(int(round(m * PT))))
-            note = f", 칸 위아래 여백 {cur:g}→{m:g}pt"
+                        pr.set(k, str(int(round(m / INSET_STEP)) * 18000))
+            note = f", 칸 위아래 여백 {cur:.2f}→{m:.2f}pt"
         short = sum(max(0.0, n - h) for h, n in zip(have, need))
         room = [max(0.0, h - n) for h, n in zip(have, need)]
         take = min(1.0, short / sum(room)) if sum(room) else 0.0
@@ -1234,6 +1244,114 @@ def _need_only(tbl, margin: float | None = None) -> list[float]:
             tr.set("h", h)
 
 
+# ---- CB18–CB20, W01 (2026-12-10 user): tells that a deck was machine-made --------------------------
+# CB18 font size / line pitch / paragraph spacing not in 0.5 pt steps (10.3pt, 13.1pt).
+# CB19 table cells not centred vertically (no anchor = PowerPoint top).
+# CB20 a filled shape whose left and right text insets differ, sit off the 0.05 cm grid,
+#      or differ from same-size sibling boxes on the slide.
+# W01  awkward pure-Korean words and non-business tone (business_wording.py).
+_DEFAULT_INSETS = {0, 45720, 91440}      # PowerPoint's own 0 / 0.127 / 0.254 cm
+
+
+def _off_half_point(val: str | None) -> bool:
+    return val is not None and val.lstrip("-").isdigit() and int(val) % 50 != 0
+
+
+def point_steps(root, page: int) -> list[dict]:
+    """CB18: every sz and spcPts value is a whole 0.5 pt."""
+    bad = []
+    for tag in ("rPr", "defRPr", "endParaRPr"):
+        bad += [f"{int(e.get('sz')) / 100:g}pt" for e in root.iter("{%s}%s" % (NS["a"], tag)) if _off_half_point(e.get("sz"))]
+    for e in root.iter("{%s}spcPts" % NS["a"]):
+        if _off_half_point(e.get("val")):
+            bad.append(f"간격 {int(e.get('val')) / 100:g}pt")
+    if not bad:
+        return []
+    uniq = sorted(set(bad), key=bad.index)
+    return [{"code": "CB18", "page": page,
+             "msg": f"글자 크기·줄간격이 0.5pt 단위가 아닙니다({len(bad)}곳: {', '.join(uniq[:5])}) — 10·10.5·11pt처럼 0.5pt 단위로"}]
+
+
+def table_centring(root, page: int) -> list[dict]:
+    """CB19: every visible table cell is anchored in the vertical centre."""
+    out = []
+    for gf in root.iter("{%s}graphicFrame" % NS["p"]):
+        tbl = gf.find(".//a:tbl", NS)
+        if tbl is None:
+            continue
+        cells = [tc for tc in tbl.iter("{%s}tc" % NS["a"]) if not (tc.get("hMerge") or tc.get("vMerge"))]
+        off, uneven = [], 0
+        for tc in cells:
+            pr = _q(tc, "a:tcPr")
+            anchor = pr.get("anchor") if pr is not None else None
+            if anchor != "ctr":
+                off.append(anchor or "없음(위)")
+            mar = (lambda k: int(pr.get(k)) if pr is not None and pr.get(k) is not None else 91440)
+            if abs(mar("marL") - mar("marR")) > 18000:
+                uneven += 1
+        if uneven:
+            nv = gf.find("p:nvGraphicFramePr/p:cNvPr", NS)
+            out.append({"code": "CB19", "page": page,
+                        "msg": f"{(nv.get('name') if nv is not None else None) or '표'}: 셀 {uneven}개의 좌우 여백이 다릅니다 — 같은 값으로"})
+        if off:
+            nv = gf.find("p:nvGraphicFramePr/p:cNvPr", NS)
+            name = (nv.get("name") if nv is not None else None) or "표"
+            out.append({"code": "CB19", "page": page,
+                        "msg": f"{name}: 셀 {len(off)}/{len(cells)}개가 세로 가운데 정렬이 아닙니다(anchor {sorted(set(off))[0]}) — 셀 세로 가운데(anchor=ctr)로"})
+    return out
+
+
+def inset_balance(root, page: int) -> list[dict]:
+    """CB20: text inside a filled shape keeps equal left/right insets on the 0.05 cm grid."""
+    out, boxes = [], []
+    for sp in root.iter("{%s}sp" % NS["p"]):
+        tb, g = _q(sp, "p:txBody"), _xfrm(sp)
+        if tb is None or g is None or not _visible(sp) or not "".join(t.text or "" for t in tb.iter("{%s}t" % NS["a"])).strip():
+            continue
+        bp = _q(tb, "a:bodyPr")
+        get = (lambda k: int(bp.get(k)) if bp is not None and bp.get(k) is not None else 91440)
+        l_ins, r_ins = get("lIns"), get("rIns")
+        label = "".join(t.text or "" for t in tb.iter("{%s}t" % NS["a"])).strip()[:12]
+        if abs(l_ins - r_ins) > 18000:
+            out.append({"code": "CB20", "page": page,
+                        "msg": f"상자 '{label}': 좌우 안쪽 여백이 다릅니다(왼쪽 {l_ins / 360000:.2f}cm · 오른쪽 {r_ins / 360000:.2f}cm) — 같은 값으로"})
+            continue
+        odd = [k for k in ("lIns", "rIns", "tIns", "bIns")
+               if bp is not None and bp.get(k) is not None and int(bp.get(k)) not in _DEFAULT_INSETS and int(bp.get(k)) % 18000]
+        if odd:
+            out.append({"code": "CB20", "page": page,
+                        "msg": f"상자 '{label}': 안쪽 여백이 0.05cm 단위가 아닙니다("
+                               + ", ".join(f"{k} {int(bp.get(k)) / 360000:.3f}cm" for k in odd) + ") — 0.1·0.15·0.2cm처럼"})
+            continue
+        boxes.append((round(g[2]), round(g[3]), l_ins, label))
+    groups: dict[tuple[int, int], set[int]] = {}
+    for w, h, l_ins, _ in boxes:
+        groups.setdefault((w, h), set()).add(l_ins)
+    for (w, h), ins in groups.items():
+        if len(ins) > 1 and max(ins) - min(ins) > 18000:
+            out.append({"code": "CB20", "page": page,
+                        "msg": f"같은 크기 상자({w}×{h}pt)끼리 안쪽 여백이 다릅니다("
+                               + " · ".join(f"{v / 360000:.2f}cm" for v in sorted(ins)) + ") — 한 값으로 맞추세요"})
+    return out
+
+
+def wording(root, page: int) -> list[dict]:
+    """W01: pure-Korean coinages and chatty tone in slide text."""
+    try:
+        import business_wording as bw
+    except Exception:  # noqa: BLE001
+        return []
+    seen, out = set(), []
+    for p in root.iter("{%s}p" % NS["a"]):
+        text = "".join(t.text or "" for t in p.iter("{%s}t" % NS["a"]))
+        for hit in bw.find(text):
+            if hit["word"] in seen:
+                continue
+            seen.add(hit["word"])
+            out.append({"code": "W01", "page": page, "level": hit["level"], "msg": bw.message(hit)})
+    return out
+
+
 def check(path: Path, pages: str | None = None) -> list[dict]:
     z = zipfile.ZipFile(path)
     pres = etree.fromstring(z.read("ppt/presentation.xml"))
@@ -1254,6 +1372,10 @@ def check(path: Path, pages: str | None = None) -> list[dict]:
         out.extend(heading_in_body(root, sw, sh, i))
         out.extend(overlap_check(root, sw, sh, i))
         out.extend(equation_gaps(root, i))
+        out.extend(point_steps(root, i))
+        out.extend(table_centring(root, i))
+        out.extend(inset_balance(root, i))
+        out.extend(wording(root, i))
         for f in hidden_text(root, z, name):
             f["page"] = i
             out.append(f)
@@ -1265,11 +1387,18 @@ def check(path: Path, pages: str | None = None) -> list[dict]:
 LEVEL = {"CB08": "ERROR", "CB09": "ERROR", "CB10": "WARN", "CB11": "ERROR", "CB12": "ERROR", "CB14": "ERROR",
          "CB15": "ERROR",  # 2026-12-07 user: 제목과 본문을 한 도형에 넣어 가운데로 몰림
          "CB16": "ERROR",  # 2026-12-08 user: 내용이 많아지면 표·글이 늘어나 아래 개체와 겹침
-         "CB17": "ERROR"}  # 2026-12-08 user: 수식이 틀 위에 붙고 아래만 빔
+         "CB17": "ERROR",  # 2026-12-08 user: 수식이 틀 위에 붙고 아래만 빔
+         # 2026-12-10 user: AI가 만든 티 — 0.1pt 단위 글자 크기, 셀 세로 정렬 안 됨, 좌우 여백 다름, 순우리말·비업무 어투
+         "CB18": "ERROR", "CB19": "ERROR", "CB20": "ERROR", "W01": "ERROR"}
+
+
+def level_of(f: dict) -> str:
+    """A finding's level: its own (W01 WARN words) or the code's."""
+    return f.get("level") or LEVEL[f["code"]]
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="CB08–CB17 text fill, hidden-text, overflow/overlap and equation-gap check on a finished PPTX")
+    ap = argparse.ArgumentParser(description="CB08–CB20/W01 text fill, hidden-text, overflow/overlap, equation-gap, 0.5pt/centring/inset and wording check on a finished PPTX")
     ap.add_argument("pptx", type=Path)
     ap.add_argument("--pages", help="e.g. 3,5-9")
     ap.add_argument("--json", type=Path)
@@ -1290,13 +1419,13 @@ def main(argv=None) -> int:
         args.pptx = args.fix
     found = [f for f in check(args.pptx, args.pages) if codes is None or f["code"] in codes]
     for f in found:
-        print(f"[{LEVEL[f['code']]}] {f['code']} p{f['page']}: {f['msg']}")
+        print(f"[{level_of(f)}] {f['code']} p{f['page']}: {f['msg']}")
     counts = {c: sum(f["code"] == c for f in found) for c in LEVEL if codes is None or c in codes}
     print(f"[pptx_fill] {args.pptx.name}: " + " · ".join(f"{c} {n}" for c, n in counts.items()))
     if args.json:
         public = [{k: v for k, v in f.items() if not k.startswith("_")} for f in found]
         args.json.write_text(json.dumps(public, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return 1 if args.strict and any(n for c, n in counts.items() if LEVEL[c] == "ERROR") else 0
+    return 1 if args.strict and any(level_of(f) == "ERROR" for f in found) else 0
 
 
 if __name__ == "__main__":
