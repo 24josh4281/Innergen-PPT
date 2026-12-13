@@ -37,9 +37,10 @@ import math
 import re
 import shutil
 import sys
+import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -65,6 +66,8 @@ class Fit:
 
     def __init__(self) -> None:
         self.clipped: list[str] = []
+        self.notes: list[str] = []
+        self.form = "table"
 
     def lines(self, text: str, size: float, width: float, max_lines: int, bold: bool = False) -> list[str]:
         """Wrap with balanced line lengths; a newline in the text is an author-chosen break."""
@@ -100,35 +103,159 @@ def _fs(cv: Canvas) -> tuple[float, float, float]:
     return small, body, head
 
 
-def _conclusion(cv: Canvas, data: dict[str, Any], box: tuple[float, float, float, float], fit: Fit
-                ) -> tuple[float, float, float, float]:
-    """Reserve the bottom band for the one-sentence conclusion strip (v32 §6.2)."""
-    X, Y, W, H = box
-    msg = data.get("conclusion")
-    if not msg:
-        return box
-    small, body, head = _fs(cv)
-    h = body * 2.7
-    y = Y + H - h
-    cv.rect("conclusion-box", X, y, W, h, fill=cv.fam["pale"])
-    cv.rect("conclusion-bar", X, y, 4, h, fill=cv.fam["accent"])
-    lines = fit.lines(msg, body, W - body * 2.4, 1, bold=True)
-    cv.text_block("conclusion-text", X + body * 1.2, y, lines, body, h, fill=cv.fam["navy"], bold=True)
-    return X, Y, W, H - h - body * 0.8
+# Layout constants shared by every form. The fill floors sit a little above the QA
+# thresholds (CB08: box 0.60, native-table row 0.50) so grid rounding cannot undercut them.
+PT = 4 / 3                         # px per pt
+BOX_FILL = 0.64
+ROW_FILL = 0.52
+FILL_GOAL = 0.75
+PITCH_MIN, PITCH_MAX = 1.32, 1.8   # line pitch as a multiple of the font size
+CELL_PAD = 3.78                    # 0.1cm inset on every side (CB20)
+TABLE_INSET = 7.0                  # horizontal room kept free when wrapping table text
 
 
-def _stack(cv: Canvas, x: float, y_top: float, h: float, blocks: list[tuple], anchor: str = "start") -> None:
-    """Centre a content group (badge, label, description) vertically in its box (group centering)."""
-    def height(size: float, n: int, leading: float) -> float:
-        return size * (1 + leading * (n - 1)) if n else 0
-    blocks = [b for b in blocks if b[1]]
-    total = sum(height(b[2], len(b[1]), b[3].get("leading", 1.32)) for b in blocks)
-    total += sum(b[4] for b in blocks[:-1])
-    y = y_top + max(0.0, (h - total) / 2)
-    for name, lines, size, kw, gap in blocks:
-        leading = kw.get("leading", 1.32)
-        cv.items(name, x, y + size * 0.86, lines, size, anchor=anchor, **kw) if kw.pop("split", False) else             cv.text(name, x, y + size * 0.86, lines, size, anchor=anchor, **kw)
-        y += height(size, len(lines), leading) + gap
+def _snap(px: float) -> float:
+    """Round a px length to the 0.5pt grid (CB18)."""
+    return round(px / PT * 2) / 2 * PT
+
+
+def _paras(text: Any) -> list[str]:
+    """Paragraphs of a value: list items, or the newline-separated parts of a string."""
+    parts = list(text) if isinstance(text, (list, tuple)) else str(text or "").split("\n")
+    return [p for p in (" ".join(str(s).split()) for s in parts) if p]
+
+
+def _wrap_words(text: str, size: float, width: float, bold: bool = False) -> list[str]:
+    """Greedy wrap on spaces only: never splits a word and never truncates.
+
+    Native-table fallback text must rebuild the metadata text exactly, so the
+    ellipsis and mid-word breaks of ``wrap`` are not acceptable there.
+    """
+    lines: list[str] = []
+    cur = ""
+    for word in text.split():
+        trial = f"{cur} {word}" if cur else word
+        if cur and text_width(trial, size, bold) > width:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def _wrapped(text: Any, size: float, width: float, bold: bool = False) -> list[list[str]]:
+    return [_wrap_words(p, size, max(width, size * 2), bold) for p in _paras(text)]
+
+
+def _count(text: Any, size: float, width: float, bold: bool = False) -> int:
+    return sum(len(p) for p in _wrapped(text, size, width, bold))
+
+
+def _deck_count(text: Any, size: float, width: float) -> int:
+    """Line count as the exported-deck check measures it (``pptx_fill_check._para``, CB09).
+
+    That check divides each paragraph's glyph width by the cell width with narrower glyphs than
+    ``text_width``, so it sees fewer lines than the word wrap here. Fill is judged on this lower
+    count and overflow on the higher one. Kept in step with ``pptx_fill_check._char_em`` by hand:
+    this module stays standard-library only.
+    """
+    def em(ch: str) -> float:
+        if unicodedata.east_asian_width(ch) in "WF":
+            return 0.93
+        if ch == " ":
+            return 0.25
+        if ch.isdigit():
+            return 0.56
+        return 0.62 if ch.isupper() else 0.5
+
+    room = max(1, int(width / PT))
+    return sum(max(1, -(-int(sum(em(c) for c in p) * size / PT) // room)) for p in _paras(text)) or 1
+
+
+def _lines(fit: Fit, text: Any, size: float, width: float, max_lines: int, bold: bool = False) -> list[str]:
+    """Wrapped lines of all paragraphs, cut to ``max_lines`` (recorded as clipped)."""
+    out = [ln for para in _wrapped(text, size, width, bold) for ln in para]
+    if len(out) > max_lines:
+        out = out[:max_lines]
+        out[-1] = out[-1].rstrip(" ,") + "…"
+        fit.clipped.append(" ".join(_paras(text))[:24])
+    return out or [""]
+
+
+def _note(fit: Fit, message: str) -> None:
+    if message not in fit.notes:
+        fit.notes.append(message)
+
+
+def _room(h: float, size: float, pad: float) -> int:
+    """How many lines fit in a height at the tightest pitch."""
+    return max(1, 1 + int((h - 2 * pad - size) / (size * PITCH_MIN)))
+
+
+def _fit_size(cv: Canvas, fit: Fit, rows: list[tuple[float, list[tuple[Any, float, bool]]]], *,
+              floor: float = BOX_FILL, pad: float = CELL_PAD, what: str = "", deck_slack: float = -1.0) -> float:
+    """Pick the body size (body … body + 2pt, 0.5pt steps) that fills the boxes.
+
+    ``rows`` holds one entry per row of sibling boxes: ``(height, [(text, width, bold), …])``.
+    A row is judged by its fullest member, as CB08 does. The size starts at the family body
+    size and grows only while the text is too thin for its box and still fits. ``deck_slack``
+    (table cells) is the width PowerPoint adds to the wrap width; fill is then judged on the
+    lines the exported-deck check counts (CB09), which are fewer than the word wrap here.
+    """
+    body = cv.fam["ladder"][1]
+    best = _snap(body)
+    filled = False
+    for step in range(5):
+        size = _snap(body + PT * 0.5 * step)
+        need = [(h, max([_count(t, size, w, b) for t, w, b in cells] + [1])) for h, cells in rows]
+        over = any(size * (1 + PITCH_MIN * (n - 1)) > h - 2 * pad for h, n in need)
+        if step and over:
+            break
+        if over and what:
+            _note(fit, f"{what}: 글이 넘침 — 내용을 줄이거나 항목 수를 조정해야 함")
+        best = size
+        if deck_slack >= 0:
+            need = [(h, max([_deck_count(t, size, w + deck_slack) for t, w, _ in cells] + [1])) for h, cells in rows]
+        filled = all(n * PITCH_MAX * size >= floor * h for h, n in need if n >= 2 or h > 5 * size)
+        if filled:
+            break
+    if not filled and what:
+        _note(fit, f"{what}: 내용이 적어 채움 부족 — 내용 보강 필요")
+    return best
+
+
+def _pitch(n: int, size: float, h: float, pad: float = CELL_PAD) -> float:
+    """Line pitch that spreads ``n`` lines over a height: towards 75% fill, at most 1.8 × size."""
+    grid = PT * 0.5
+    if n < 2:
+        return _snap(size * PITCH_MIN)
+    room = (h - 2 * pad - size * 1.1) / (n - 1)
+    pitch = math.floor(min(FILL_GOAL * h / n, size * PITCH_MAX, room) / grid) * grid
+    return max(pitch, math.ceil(size * 1.15 / grid) * grid)
+
+
+def _block(cv: Canvas, name: str, x: float, y: float, h: float, lines: list[str], size: float,
+           pitch: Optional[float] = None, **kw: Any) -> None:
+    """One text object, vertically centred in ``y … y + h`` with an explicit line pitch."""
+    pitch = pitch or _snap(size * PITCH_MIN)
+    top = y + (h - (size + pitch * (len(lines) - 1))) / 2
+    cv.text(name, x, top + size * 0.86, lines, size, leading=pitch / size, **kw)
+
+
+def _label_rect(cv: Canvas, name: str, x: float, y: float, w: float, h: float, fill: str,
+                stroke: Optional[str] = None, rx: float = 0.0) -> None:
+    """A label or chart-area box: carries a short label, not body text, so CB08 skips it."""
+    extra = f' stroke="{stroke}" stroke-width="1"' if stroke else ""
+    if rx:
+        extra += f' rx="{rx:g}" ry="{rx:g}"'
+    cv.parts.append(f'<rect id="{cv._id(name)}" x="{x:.2f}" y="{y:.2f}" width="{w:.2f}" height="{h:.2f}" '
+                    f'fill="{fill}"{extra} data-balance-exempt="label"/>')
+
+
+def _circle(cv: Canvas, name: str, cx: float, cy: float, r: float, fill: str) -> None:
+    cv.parts.append(f'<circle id="{cv._id(name)}" cx="{cx:.2f}" cy="{cy:.2f}" r="{r:.2f}" fill="{fill}"/>')
 
 
 def _is_dark(hex_color: str) -> bool:
@@ -147,293 +274,250 @@ def _desc_lines(it: dict[str, Any]) -> str:
     return d
 
 
-# ---------------------------------------------------------------------------
-# Forms
-# ---------------------------------------------------------------------------
-
 ROW_TAGS = (("out", "산출물"), ("done", "완료 기준"))
 
 
-def _cell_rows(it: dict[str, Any]) -> list[tuple[str, str]]:
-    """Labelled rows (산출물 / 완료 기준) when the item carries them, else the plain description."""
-    rows = [(tag, str(it[key])) for key, tag in ROW_TAGS if it.get(key)]
-    return rows or [("", _desc_lines(it))]
+def _desc_text(it: dict[str, Any]) -> str:
+    """Description as newline-separated paragraphs: desc sentences, then 산출물 / 완료 기준."""
+    parts = _paras(it.get("desc", ""))
+    parts += [f"{tag}: {' '.join(str(it[key]).split())}" for key, tag in ROW_TAGS if it.get(key)]
+    if not parts and it.get("a") and it.get("b"):
+        parts = [f"{it['a']} → {it['b']}"]
+    return "\n".join(parts)
 
 
-def _draw_cell(cv: Canvas, fit: Fit, x: float, top: float, w: float, h: float, rows: list[tuple[str, str]],
-               name: str) -> None:
-    """Split a panel into equal labelled rows; each row's tag and text are centred as one group."""
-    small, body, _ = _fs(cv)
-    rh = h / len(rows)
-    for j, (tag, text) in enumerate(rows):
-        y = top + j * rh
-        if j:
-            cv.line(f"{name}-rule", x + body * 0.5, y, x + w - body * 0.5, y, cv.fam["rule"], 0.75)
-        room = rh - body * 0.6 - (small * 1.5 if tag else 0)
-        lines = fit.lines(text, body, w - body * 1.0, max(1, int(room / (body * 1.32))))
-        _stack(cv, x + body * 0.5, y, rh, [(f"{name}-tag", [tag] if tag else [], small,
-                                            dict(fill=cv.fam["muted"], bold=True), small * 0.45),
-                                           (f"{name}-desc", lines, body, dict(split=True), 0)])
+def _titled_boxes(cv: Canvas, fit: Fit, name: str, boxes: list[dict[str, Any]], *,
+                  anchor: str = "start", what: str = "") -> None:
+    """Boxes with a heading pinned at the top and the body as one text filled by line pitch.
 
-
-def _diamond(cv: Canvas, name: str, cx: float, cy: float, r: float, fill: str) -> None:
-    cv.poly(name, [(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)], fill)
-
-
-def draw_chevron(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
-    """Ordered chevrons. Optional per item: out/done (two labelled rows), gate (decision point after
-    this step, the only accent on the page) and client (separate 고객 결정 row with approval markers)."""
-    X, Y, W, H = box
+    Box keys: x, y, w, h, title, text, tag, fill, ink (heading), body_ink, tag_ink, stroke, bar.
+    Sibling boxes share one body size (CB12); boxes of the same row share one line pitch.
+    A body grown to fill its box never ends up larger than the heading: the heading follows it
+    (9pt-body families grow to 11pt over a 10pt heading otherwise, which CB12 reads as mixed sizes).
+    """
     small, body, head = _fs(cv)
-    items = data["items"]
-    n = len(items)
-    gates = [i for i, it in enumerate(items[:-1]) if it.get("gate")]
-    client = any(it.get("client") for it in items)
-    if gates:
-        Y, H = Y + small * 2.4, H - small * 2.4
-    gap = body * (1.6 if gates else 0.35)
-    cw = (W - gap * (n - 1)) / n
-    ch = head * 3.2
-    ramp = cv.fam["ramp"]
-    client_h = 0.0
-    if client:
-        pw0 = cw - min(ch * 0.35, cw * 0.18) * 0.5 - body
-        need = max(len(wrap(str(it.get("client", "")), body, pw0, max_lines=4)) for it in items)
-        client_h = small * 1.95 + body * (1 + 1.32 * (need - 1)) + body * 1.2
-        client_h = max(client_h, (H - ch - body * 0.9 - small * 1.8) * 0.42)
-    for i, it in enumerate(items):
-        x = X + i * (cw + gap)
-        tip = min(ch * 0.35, cw * 0.18)
-        pts = [(x, Y), (x + cw - tip, Y), (x + cw, Y + ch / 2), (x + cw - tip, Y + ch), (x, Y + ch)]
-        if i:
-            pts.append((x + tip, Y + ch / 2))
-        # With a gate the steps share one tone so the gate is the single emphasis.
-        fill = cv.fam["navy"] if gates else ramp[min(len(ramp) - 1, 1 + round(i * (len(ramp) - 2) / max(1, n - 1)))]
-        dark = _is_dark(fill)
-        cv.poly("step-chevron", pts, fill)
-        lines = fit.lines(f"{i + 1}. {it['label']}", body, cw - tip * 2 - body * 0.6, 2, bold=True)
-        cv.text_block("step-label", x + (cw - tip * (0 if i else 1)) / 2 + (tip / 2 if i else 0), Y, lines, body, ch,
-                      fill=cv.fam["white"] if dark else cv.fam["navy"], bold=True, anchor="middle", leading=1.15)
-        top = Y + ch + body * 0.9
-        if it.get("period"):
-            cv.text("step-period", x + cw / 2, top + small * 0.9, it["period"], small, fill=cv.fam["muted"], anchor="middle")
-            top += small * 1.8
-        pw = cw - tip * 0.5
-        bottom = Y + H - (client_h + body * 0.5 if client else 0)
-        cv.rect("step-panel", x, top, pw, bottom - top, fill=cv.fam["zebra"])
-        _draw_cell(cv, fit, x, top, pw, bottom - top, _cell_rows(it), "step")
-        if client:
-            cy = Y + H - client_h
-            cv.rect("client-cell", x, cy, pw, client_h, fill=cv.fam["white"], stroke=cv.fam["mid"])
-            _draw_cell(cv, fit, x, cy, pw, client_h, [(data.get("client_label", "고객 결정"), str(it.get("client", "")))],
-                       "client")
-            # Approval marker on the cell's top-right corner; with a gate only the gate carries emphasis.
-            if not gates:
-                _diamond(cv, "client-approval", x + pw - body * 0.6, cy, body * 0.42, cv.fam["navy"])
-        if i in gates:
-            gx = x + cw + gap / 2
-            r = min(gap * 0.42, body * 0.7)
-            cv.line("gate-rule", gx, Y - small * 0.9, gx, Y + H, cv.fam["accent"], 1.5, dash=True)
-            _diamond(cv, "gate-marker", gx, Y + ch / 2, r, cv.fam["accent"])
-            tag = fit.lines(str(it["gate"]), small, cw, 1, bold=True)
-            cv.text("gate-label", gx, Y - small * 1.2, tag, small, fill=cv.fam["accent"], bold=True, anchor="middle")
+    fam = cv.fam
+    pad = body * 0.7
+    tag_h = small * 1.5 if any(b.get("tag") for b in boxes) else 0.0
+    groups: dict[tuple[int, int], list[int]] = {}
+    for i, b in enumerate(boxes):
+        groups.setdefault((round(b["y"]), round(b["h"])), []).append(i)
+    for _ in range(2):
+        titles = [fit.lines(b["title"], head, b["w"] - 2 * pad, 2, bold=True) for b in boxes]
+        title_lines = max(len(t) for t in titles)
+        top = pad + tag_h + head * (1 + 1.2 * (title_lines - 1)) + body * 0.8
+        rows = [(boxes[ids[0]]["h"] - top - pad,
+                 [(boxes[i].get("text", ""), boxes[i]["w"] - 2 * pad, False) for i in ids]) for ids in groups.values()]
+        size = _fit_size(cv, fit, rows, floor=0.55, pad=0, what=what)
+        if size <= head + 0.01:
+            break
+        head = size
+    for ids in groups.values():
+        area = boxes[ids[0]]["h"] - top - pad
+        cap = _room(area, size, 0)
+        wrapped = {i: _lines(fit, boxes[i].get("text", ""), size, boxes[i]["w"] - 2 * pad, cap) for i in ids}
+        pitch = _pitch(max(len(v) for v in wrapped.values()), size, area, 0)
+        # A short body centred under a pinned heading leaves the box bottom-heavy (CB01):
+        # lower it until the margins differ by under a tenth of the box, when a small move does it.
+        slack = {i: (area - size - pitch * (len(wrapped[i]) - 1)) / 2 - 0.09 * boxes[i]["h"] for i in ids}
+        drop = {i: s if 0 < s <= size * 1.5 else 0.0 for i, s in slack.items()}
+        for i in ids:
+            b = boxes[i]
+            x, y, w, h = b["x"], b["y"], b["w"], b["h"]
+            cv.rect(name, x, y, w, h, fill=b.get("fill", fam["zebra"]), stroke=b.get("stroke"))
+            if b.get("bar"):
+                cv.rect(f"{name}-bar", x, y, w, 4, fill=fam["accent"])
+            tx = x + w / 2 if anchor == "middle" else x + pad
+            if b.get("tag"):
+                cv.text(f"{name}-tag", tx, y + pad + small * 0.86, str(b["tag"]), small,
+                        fill=b.get("tag_ink", fam["accent"]), bold=True, anchor=anchor)
+            cv.text(f"{name}-title", tx, y + pad + tag_h + head * 0.86, titles[i], head,
+                    fill=b.get("ink", fam["navy"]), bold=True, anchor=anchor, leading=1.2)
+            if wrapped[i] != [""]:
+                _block(cv, f"{name}-text", tx, y + top + drop[i], area, wrapped[i], size, pitch,
+                       fill=b.get("body_ink", fam["text"]), anchor=anchor)
 
 
-def draw_steps(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
-    X, Y, W, H = box
-    small, body, head = _fs(cv)
-    items = data["items"]
-    n = len(items)
-    row = H / n
-    r = min(row * 0.32, head * 1.1)
-    label_w = W * 0.27
-    for i, it in enumerate(items):
-        y = Y + i * row
-        cy = y + row / 2
-        if i < n - 1:
-            cv.line("steps-spine", X + r, cy + r, X + r, cy + row - r, cv.fam["mid"], 2)
-        cv.rect("steps-dot", X, cy - r, 2 * r, 2 * r, fill=cv.fam["accent"] if i == 0 else cv.fam["navy"], rx=r)
-        cv.text("steps-no", X + r, cy + head * 0.35, str(i + 1), head, fill=cv.fam["white"], bold=True, anchor="middle")
-        lx = X + 2 * r + body
-        lab = fit.lines(it["label"], head, label_w - body, 2, bold=True)
-        cv.text_block("steps-label", lx, y, lab, head, row, fill=cv.fam["navy"], bold=True, leading=1.15)
-        dx = lx + label_w
-        max_l = max(1, int((row - body * 0.6 - (small * 1.6 if it.get("period") else 0)) / (body * 1.32)))
-        desc = fit.lines(_desc_lines(it), body, X + W - dx, max_l)
-        _stack(cv, dx, y, row, [("steps-period", [it["period"]] if it.get("period") else [], small,
-                                 dict(fill=cv.fam["accent"], bold=True), small * 0.4),
-                                ("steps-desc", desc, body, dict(split=True), 0)])
-        if i:
-            cv.line("steps-rule", lx, y, X + W, y, cv.fam["rule"], 0.75)
+def _tc(text: Any = "", *, bold: bool = False, align: str = "", fill: str = "", color: str = "",
+        row_span: int = 1, lead: str = "") -> dict[str, Any]:
+    """A table cell: paragraphs of ``text``; ``lead`` adds a bold first paragraph."""
+    paras = [(p, bold) for p in _paras(text)]
+    if lead:
+        paras.insert(0, (lead, True))
+    return {"paras": paras or [("–", bold)], "align": align, "fill": fill, "color": color, "row_span": row_span}
 
 
-def draw_timeline(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
-    X, Y, W, H = box
-    small, body, head = _fs(cv)
-    items = data["items"]
-    n = len(items)
-    col = W / n
-    size = small if n > 4 else body
-    labels = [fit.lines(it["label"], head, col - body, 2, bold=True) for it in items]
-    descs = [fit.lines(_desc_lines(it), size, col - body * 0.8, 6) for it in items]
-    lab_h = head * 1.15 * max(len(l) for l in labels)
-    desc_h = size * 1.32 * max(len(d) for d in descs)
-    total = lab_h + body * 1.2 + head * 1.6 + body * 1.4 + body * 1.6 + desc_h
-    top = Y + max(0.0, (H - total) / 2)
-    axis_y = top + lab_h + body * 1.2 + head * 1.6 + body * 0.7
-    cv.rect("tl-axis", X, axis_y - 2, W, 4, fill=cv.fam["mid"])
-    for i, it in enumerate(items):
-        cx = X + col * (i + 0.5)
-        r = body * 0.7
-        cv.text_block("tl-label", cx, top, labels[i], head, lab_h, fill=cv.fam["navy"], bold=True, anchor="middle",
-                      leading=1.15)
-        cv.text("tl-period", cx, axis_y - body * 1.3, it.get("period") or f"{i + 1}", head, fill=cv.fam["accent"],
-                bold=True, anchor="middle")
-        cv.rect("tl-dot", cx - r, axis_y - r, 2 * r, 2 * r, fill=cv.fam["accent"] if i == n - 1 else cv.fam["navy"], rx=r)
-        dy = axis_y + body * 1.4
-        cv.line("tl-tick", cx, axis_y + r, cx, dy, cv.fam["rule"], 1)
-        cv.items("tl-desc", cx, dy + body * 1.4, descs[i], size, anchor="middle")
-        if i:
-            cv.line("tl-divider", X + col * i, dy, X + col * i, dy + body * 1.6 + desc_h, cv.fam["rule"], 0.75)
+def _para_text(cv: Canvas, x: float, y: float, lines: list[str], size: float, pitch: float, fill: str,
+               bold: bool, anchor: str) -> str:
+    """Fallback ``<text>`` of one table paragraph; its joined text must equal the metadata text."""
+    head = (f'<text id="{cv._id("cell-text")}" x="{x:.2f}" y="{y:.2f}" font-family=\'{cv.fam["font"]}\' '
+            f'font-size="{round(size, 2):g}" font-weight="{700 if bold else 400}" fill="{fill}" text-anchor="{anchor}">')
+    if len(lines) == 1:
+        return head + html.escape(lines[0]) + "</text>"
+    last = len(lines) - 1
+    spans = "".join(f'<tspan x="{x:.2f}" dy="{0 if i == 0 else round(pitch, 2):g}">'
+                    f'{html.escape(ln)}{"" if i == last else " "}</tspan>' for i, ln in enumerate(lines))
+    return head + spans + "</text>"
 
 
-def draw_cards(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
-    X, Y, W, H = box
-    small, body, head = _fs(cv)
-    items = data["items"]
-    n = len(items)
-    cols = n if n <= 3 else (2 if n == 4 else 3)
-    rows = math.ceil(n / cols)
-    gap = body * 0.8
-    cw = (W - gap * (cols - 1)) / cols
-    chh = (H - gap * (rows - 1)) / rows
-    for i, it in enumerate(items):
-        r, c = divmod(i, cols)
-        x, y = X + c * (cw + gap), Y + r * (chh + gap)
-        cv.rect("card-box", x, y, cw, chh, fill=cv.fam["zebra"], stroke=cv.fam["panel"])
-        cv.rect("card-bar", x, y, cw, 3, fill=cv.fam["accent"])
-        badge = it.get("value_label") or f"{i + 1:02d}"
-        lab = fit.lines(it["label"], head, cw - body * 2, 2, bold=True)
-        max_l = max(1, int((chh - head * 4.5) / (body * 1.32)))
-        desc = fit.lines(_desc_lines(it), body, cw - body * 2, max_l)
-        _stack(cv, x + body, y + 3, chh - 3, [
-            ("card-no", [badge], head, dict(fill=cv.fam["accent"], bold=True), head * 0.35),
-            ("card-label", lab, head, dict(fill=cv.fam["navy"], bold=True, leading=1.15), body * 0.6),
-            ("card-desc", desc, body, dict(split=True), 0)])
+def _native_table(cv: Canvas, fit: Fit, x: float, y: float, widths: list[float], heights: list[float],
+                  rows: Sequence[Sequence[Optional[dict[str, Any]]]], *, header_rows: int = 1, key_cols: int = 1,
+                  what: str = "표", size: Optional[float] = None) -> float:
+    """Emit a native PowerPoint table (``data-pptx-native="table"``) with its SVG fallback.
+
+    ``rows`` holds ``_tc`` cells; ``None`` is a cell covered by a row span above. Header rows are
+    navy, the first ``key_cols`` columns pale; a body column is centred when every cell is one
+    paragraph of at most two lines and left-aligned otherwise (CB21). Returns the body size so
+    stacked tables can share it.
+    """
+    fam = cv.fam
+    body = fam["ladder"][1]
+    nr, nc = len(rows), len(widths)
+    heights = list(heights)
+    inner = [w - 2 * TABLE_INSET for w in widths]
+    grid: list[list[Optional[dict[str, Any]]]] = []
+    for r in range(nr):
+        line: list[Optional[dict[str, Any]]] = []
+        for c in range(nc):
+            cell = rows[r][c] if c < len(rows[r]) else None
+            if cell is None:
+                line.append(None)
+                continue
+            cell = dict(cell)
+            if r < header_rows:
+                fill, color, strong = fam["navy"], fam["white"], True
+            elif c < key_cols:
+                fill, color, strong = fam["pale"], fam["navy"], True
+            else:
+                fill, color, strong = fam["white"], fam["text"], False
+            if cell["fill"] and not cell["color"]:
+                color = fam["white"] if _is_dark(cell["fill"]) else fam["navy" if strong else "text"]
+            cell["fill"] = cell["fill"] or fill
+            cell["color"] = cell["color"] or color
+            cell["paras"] = [(t, bool(b or strong)) for t, b in cell["paras"]]
+            cell["fixed"] = strong
+            line.append(cell)
+        grid.append(line)
+
+    # A header whose text needs two lines takes the height from the body rows.
+    probe = size or _snap(body + 2 * PT)
+    body_total = sum(heights[header_rows:])
+    grown = 0.0
+    for r in range(min(header_rows, nr)):
+        n = max([sum(len(_wrap_words(t, probe, inner[c], b)) for t, b in cell["paras"])
+                 for c, cell in enumerate(grid[r]) if cell] + [1])
+        need = probe * (1 + PITCH_MIN * (n - 1)) + probe * 1.2
+        if need > heights[r]:
+            grown += need - heights[r]
+            heights[r] = need
+    if grown and body_total > grown:
+        scale = (body_total - grown) / body_total
+        heights[header_rows:] = [h * scale for h in heights[header_rows:]]
+
+    if size is None:
+        judged = []
+        for r in range(header_rows, nr):
+            cells = [("\n".join(t for t, _ in cell["paras"]), inner[c], any(b for _, b in cell["paras"]))
+                     for c, cell in enumerate(grid[r]) if cell and cell["row_span"] == 1]
+            if cells:
+                judged.append((heights[r], cells))
+        size = _fit_size(cv, fit, judged, floor=ROW_FILL, pad=CELL_PAD, what=what,
+                         deck_slack=2 * (TABLE_INSET - CELL_PAD))
+
+    wrapped: dict[tuple[int, int], list[list[str]]] = {}
+    for r in range(nr):
+        for c in range(nc):
+            cell = grid[r][c]
+            if cell:
+                wrapped[(r, c)] = [_wrap_words(t, size, inner[c], b) for t, b in cell["paras"]]
+
+    def n_lines(r: int, c: int) -> int:
+        return sum(len(p) for p in wrapped[(r, c)])
+
+    col_align = []
+    for c in range(nc):
+        short = all(len(grid[r][c]["paras"]) == 1 and n_lines(r, c) <= 2
+                    for r in range(header_rows, nr) if grid[r][c])
+        col_align.append("ctr" if short else "l")
+
+    # One body line spacing for the whole table, stated in the payload so the exported deck does
+    # not depend on the exporter's own estimate: towards 75% of the thinnest multi-line row as the
+    # deck check counts it, never past 92% of the fullest row as wrapped here, 150% at most.
+    low, high = [], []
+    for r in range(header_rows, nr):
+        cells = [c for c in range(nc) if grid[r][c] and grid[r][c]["row_span"] == 1]
+        room = max(1.0, heights[r] - 2 * CELL_PAD)
+        n_low = max([_deck_count("\n".join(t for t, _ in grid[r][c]["paras"]), size, widths[c] - 2 * CELL_PAD)
+                     for c in cells] + [1])
+        if n_low >= 2:
+            low.append(n_low * 1.2 * size / room)
+        high.append(max([n_lines(r, c) for c in cells] + [1]) * 1.2 * size / room)
+    spacing = 100
+    if low and min(low) < ROW_FILL + 0.08:
+        spacing = int(min(1.5, FILL_GOAL / min(low), 0.92 / max(high)) * 100) // 5 * 5
+    spacing = spacing if spacing >= 110 else 100
+
+    xs, ys = [x], [y]
+    for w in widths:
+        xs.append(xs[-1] + w)
+    for h in heights:
+        ys.append(ys[-1] + h)
+    sides = ("left", "right", "top", "bottom")
+    parts: list[str] = []
+    payload_rows: list[list[Any]] = []
+    for r in range(nr):
+        row_n = max([n_lines(r, c) for c in range(nc) if grid[r][c] and grid[r][c]["row_span"] == 1] + [1])
+        row_pitch = _pitch(row_n, size, heights[r])
+        out: list[Any] = []
+        for c in range(nc):
+            cell = grid[r][c]
+            if cell is None:
+                out.append("")
+                continue
+            span = max(1, min(cell["row_span"], nr - r))
+            ch = ys[r + span] - ys[r]
+            n = n_lines(r, c)
+            pitch = row_pitch if span == 1 else _pitch(n, size, ch)
+            align = cell["align"] or ("ctr" if cell["fixed"] else col_align[c])
+            anchor = "middle" if align == "ctr" else "start"
+            tx = xs[c] + widths[c] / 2 if align == "ctr" else xs[c] + TABLE_INSET
+            parts.append(f'<rect id="{cv._id("cell")}" x="{xs[c]:.2f}" y="{ys[r]:.2f}" width="{widths[c]:.2f}" '
+                         f'height="{ch:.2f}" fill="{cell["fill"]}" stroke="{fam["rule"]}" stroke-width="0.75"/>')
+            base = ys[r] + (ch - (size + pitch * (n - 1))) / 2 + size * 0.86
+            done = 0
+            for (_, bold), lines in zip(cell["paras"], wrapped[(r, c)]):
+                parts.append(_para_text(cv, tx, base + done * pitch, lines, size, pitch, cell["color"], bold, anchor))
+                done += len(lines)
+            entry: dict[str, Any] = {
+                "paragraphs": [{"runs": [{"text": t, "bold": b, "font_size": round(size, 2), "color": cell["color"]}],
+                                "align": align} for t, b in cell["paras"]],
+                "align": align, "valign": "ctr", "fill": cell["fill"],
+                "padding": {s: round(CELL_PAD, 2) for s in sides},
+                "borders": {s: {"style": "solid", "color": fam["rule"], "width": 0.75} for s in sides},
+            }
+            if span > 1:
+                entry["row_span"] = span
+            out.append(entry)
+        payload_rows.append(out)
+    payload = {
+        "x": round(x, 2), "y": round(y, 2), "width": round(sum(widths), 2), "height": round(sum(heights), 2),
+        "columns": payload_rows[0], "rows": payload_rows[1:], "header_rows": header_rows,
+        "column_widths": [round(w, 2) for w in widths], "row_heights": [round(h, 2) for h in heights],
+        "style": {"font_family": fam["font"].split(",")[0].strip().strip('"'), "font_size": round(size, 2),
+                  "band_row": False, "line_spacing": spacing if spacing > 100 else "off"},
+    }
+    meta = html.escape(json.dumps(payload, ensure_ascii=False))
+    cv.parts.append(f'<g id="{cv._id("ntable")}" data-pptx-native="table" data-diagram-table="{fit.form}">'
+                    f'<metadata data-pptx-native="table">{meta}</metadata>{"".join(parts)}</g>')
+    return size
 
 
-def draw_table(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
-    X, Y, W, H = box
-    small, body, head = _fs(cv)
-    items = data["items"]
-    if all(it.get("group") for it in items) and not data.get("columns"):
-        _draw_group_table(cv, data, box, fit)
-        return
-    unit = data.get("unit", "")
-    # (header, cell getter, relative width, emphasis); only columns that carry content
-    cols: list[tuple[str, Callable[[dict], str], float, bool]] = [(data.get("label_header", "구분"), lambda it: it["label"], 1.0, True)]
-    if data.get("columns") and all("a" in it for it in items):
-        cols += [(data["columns"][0], lambda it: str(it.get("a", "")), 1.8, False),
-                 (data["columns"][1], lambda it: str(it.get("b", "")), 1.8, False)]
-    elif any(it.get("desc") for it in items):
-        cols.append((data.get("desc_header", "내용"), _desc_lines, 2.8, False))
-    if all("x" in it and "y" in it for it in items):
-        axes = data.get("axes", {"x": "x", "y": "y"})
-        cols += [(axes["y"], lambda it: f"{float(it['y']):g}", 0.6, False), (axes["x"], lambda it: f"{float(it['x']):g}", 0.6, False)]
-    if all(it.get("value") is not None for it in items):
-        cols.append((data.get("value_header", f"값({unit})" if unit else "값"),
-                     lambda it: f"{float(it['value']):,g}{it.get('unit', '') if not unit else ''}", 0.7, True))
-    total = sum(c[2] for c in cols)
-    widths = [c[2] / total for c in cols]
-    hh = body * 2.4
-    cv.rect("tbl-head", X, Y, W, hh, fill=cv.fam["navy"])
-    x = X
-    for (h, *_), w in zip(cols, widths):
-        cv.text("tbl-head-text", x + body * 0.7, Y + hh / 2 + body * 0.35, h, body, fill=cv.fam["white"], bold=True)
-        x += W * w
-    row = (H - hh) / len(items)
-    for i, it in enumerate(items):
-        y = Y + hh + i * row
-        if i % 2:
-            cv.rect("tbl-zebra", X, y, W, row, fill=cv.fam["zebra"])
-        cv.line("tbl-rule", X, y + row, X + W, y + row, cv.fam["rule"], 0.75)
-        x = X
-        max_l = max(1, int((row - body * 0.5) / (body * 1.3)))
-        for (h, get, _, bold), w in zip(cols, widths):
-            lines = fit.lines(get(it), body, W * w - body * 1.4, max_l, bold=bold)
-            cv.text_block("tbl-cell", x + body * 0.7, y, lines, body, row,
-                          fill=cv.fam["navy"] if bold else cv.fam["text"], bold=bold, leading=1.3)
-            x += W * w
-
-
-def _draw_group_table(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
-    X, Y, W, H = box
-    small, body, head = _fs(cv)
-    groups = _groups(data["items"])
-    has_desc = any(_desc_lines(it) for it in data["items"])
-    widths = [0.2, 0.3, 0.5] if has_desc else [0.24, 0.76]
-    heads = [data.get("group_header", "구분"), data.get("label_header", "항목")] + (["내용"] if has_desc else [])
-    hh = body * 2.4
-    cv.rect("tbl-head", X, Y, W, hh, fill=cv.fam["navy"])
-    x = X
-    for h, w in zip(heads, widths):
-        cv.text("tbl-head-text", x + body * 0.7, Y + hh / 2 + body * 0.35, h, body, fill=cv.fam["white"], bold=True)
-        x += W * w
-    row = (H - hh) / len(data["items"])
-    y = Y + hh
-    for gi, (g, members) in enumerate(groups):
-        gh = row * len(members)
-        cv.rect("tbl-group", X, y, W * widths[0], gh, fill=cv.fam["pale"])
-        cv.text_block("tbl-group-text", X + body * 0.7, y, fit.lines(g, body, W * widths[0] - body * 1.4, 3, bold=True),
-                      body, gh, fill=cv.fam["navy"], bold=True)
-        for k, it in enumerate(members):
-            ry = y + k * row
-            cv.line("tbl-rule", X + W * widths[0], ry + row, X + W, ry + row, cv.fam["rule"], 0.75)
-            x = X + W * widths[0]
-            cells = [it["label"]] + ([_desc_lines(it)] if has_desc else [])
-            for j, (cell, w) in enumerate(zip(cells, widths[1:])):
-                lines = fit.lines(cell, body, W * w - body * 1.4, max(1, int((row - body * 0.5) / (body * 1.3))), bold=j == 0)
-                cv.text_block("tbl-cell", x + body * 0.7, ry, lines, body, row, bold=j == 0,
-                              fill=cv.fam["navy"] if j == 0 else cv.fam["text"])
-                x += W * w
-        y += gh
-        cv.line("tbl-group-rule", X, y, X + W, y, cv.fam["navy"] if gi < len(groups) - 1 else cv.fam["rule"], 1)
-
-
-def draw_hub(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
-    X, Y, W, H = box
-    small, body, head = _fs(cv)
-    items = data["items"]
-    n = len(items)
-    cx, cy = X + W / 2, Y + H / 2
-    hub_w, hub_h = W * 0.2, min(H * 0.3, head * 5)
-    cv.rect("hub-core", cx - hub_w / 2, cy - hub_h / 2, hub_w, hub_h, fill=cv.fam["navy"], rx=hub_h / 2)
-    core_txt = data.get("hub") or re.split(r"\s[–-]\s", re.sub(r"^\s*[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVX\d]+\.\s*", "", data.get("title", "")))[-1]
-    core = fit.lines(core_txt, head, hub_w - body * 2, 2, bold=True)
-    cv.text_block("hub-core-text", cx, cy - hub_h / 2, core, head, hub_h, fill=cv.fam["white"], bold=True,
-                  anchor="middle", leading=1.15)
-    left = [it for i, it in enumerate(items) if i % 2 == 0]
-    right = [it for i, it in enumerate(items) if i % 2 == 1]
-    side_w = (W - hub_w) / 2 - body * 2.2
-    for side, group in ((-1, left), (1, right)):
-        k = len(group)
-        if not k:
-            continue
-        bh = (H - body * (k - 1)) / k
-        for j, it in enumerate(group):
-            y = Y + j * (bh + body)
-            x = X if side < 0 else X + W - side_w
-            cv.rect("hub-node", x, y, side_w, bh, fill=cv.fam["zebra"], stroke=cv.fam["panel"])
-            cv.rect("hub-node-bar", x if side > 0 else x + side_w - 4, y, 4, bh, fill=cv.fam["accent"])
-            ax = x + side_w if side < 0 else x
-            cv.line("hub-link", ax, y + bh / 2, cx + side * hub_w * 0.42, cy, cv.fam["light"], 1.5)
-            lab = fit.lines(it["label"], head, side_w - body * 1.6, 1, bold=True)
-            max_l = max(1, int((bh - head * 2.4) / (body * 1.32)))
-            desc = fit.lines(_desc_lines(it), body, side_w - body * 1.6, max_l)
-            _stack(cv, x + body * 0.8 + (4 if side > 0 else 0), y, bh, [
-                ("hub-label", lab, head, dict(fill=cv.fam["navy"], bold=True), body * 0.5),
-                ("hub-desc", desc, body, dict(split=True), 0)])
-
+# ---------------------------------------------------------------------------
+# Forms
+# ---------------------------------------------------------------------------
+# Every form spans the whole body box: something sits on each of its four edges (C09, C10,
+# CB03). Rows, columns and card bands are native tables (O04); text in a shape is a pinned
+# heading plus one body text filled by line pitch (CB08, CB15).
 
 def _groups(items: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]]]:
     order: list[str] = []
@@ -444,137 +528,437 @@ def _groups(items: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]
     return [(g, [it for it in items if it.get("group", "") == g]) for g in order]
 
 
+def draw_chevron(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
+    X, Y, W, H = box
+    small, body, head = _fs(cv)
+    fam = cv.fam
+    items = data["items"]
+    n = len(items)
+    cw = W / n
+    top = small * 2.4 if any(it.get("gate") for it in items) else 0.0
+    cy = Y + top
+    ch = head * 3.2
+    tip = min(ch * 0.3, cw * 0.12)
+    for i, it in enumerate(items):
+        x = X + i * cw
+        pts = [(x - tip if i else x, cy), (x + cw - tip, cy), (x + cw, cy + ch / 2), (x + cw - tip, cy + ch),
+               (x - tip if i else x, cy + ch)]
+        if i:
+            pts.append((x, cy + ch / 2))
+        cv.poly("chevron", pts, fam["navy"] if i % 2 == 0 else fam["accent"], stroke=fam["white"])
+        label = fit.lines(it["label"], head, cw - tip - body * 1.2, 2, bold=True)
+        _block(cv, "chevron-label", x + (cw - tip) / 2 + (tip / 2 if i else 0), cy, ch, label, head,
+               _snap(head * 1.2), fill=fam["white"], bold=True, anchor="middle")
+        if it.get("gate"):
+            r = small * 0.45
+            gx = min(x + cw - tip, X + W - r)
+            at_edge = i == n - 1
+            cv.text("gate-label", X + W if at_edge else gx, Y + small * 0.78, str(it["gate"]), small,
+                    fill=fam["accent"], bold=True, anchor="end" if at_edge else "middle")
+            gy = Y + small * 1.75
+            cv.poly("gate", [(gx, gy - r), (gx + r, gy), (gx, gy + r), (gx - r, gy)], fam["accent"])
+    ty = cy + ch + body * 0.5
+    rows: list[list[Optional[dict[str, Any]]]] = []
+    heights: list[float] = []
+    periods = any(it.get("period") for it in items)
+    if periods:
+        rows.append([_tc(it.get("period", ""), fill=fam["pale"], color=fam["navy"], bold=True, align="ctr")
+                     for it in items])
+        heights.append(body * 2.2)
+    rows.append([_tc(_desc_text(it)) for it in items])
+    if any(it.get("client") for it in items):
+        lead = data.get("client_label", "고객 결정")
+        rows.append([_tc(it["client"], lead=lead) if it.get("client") else _tc("") for it in items])
+    rest = Y + H - ty - sum(heights)
+    body_rows = len(rows) - len(heights)
+    heights += [rest / body_rows] * body_rows
+    _native_table(cv, fit, X, ty, [cw] * n, heights, rows, header_rows=1 if periods else 0, key_cols=0,
+                  what="단계 내용 표")
+
+
+def draw_steps(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
+    X, Y, W, H = box
+    small, body, head = _fs(cv)
+    fam = cv.fam
+    items = data["items"]
+    n = len(items)
+    tw = head * 3.4
+    hh = body * 2.4
+    rh = (H - hh) / n
+    tip = min(rh * 0.18, body * 0.8)
+    num = _snap(head * 1.25)
+    _label_rect(cv, "step-head", X, Y, tw, hh, fam["navy"])
+    cv.text("step-head-text", X + tw / 2, Y + hh / 2 + body * 0.35, "순서", body, fill=fam["white"], bold=True,
+            anchor="middle")
+    for i in range(n):
+        y0 = Y + hh + i * rh
+        y1 = y0 + rh
+        pts = [(X, y0 - tip), (X + tw / 2, y0), (X + tw, y0 - tip)] if i else [(X, y0), (X + tw, y0)]
+        pts += [(X + tw, y1 - tip), (X + tw / 2, y1), (X, y1 - tip)]
+        cv.poly("step-tile", pts, fam["navy"] if i == n - 1 else fam["accent"], stroke=fam["white"])
+        cv.text("step-num", X + tw / 2, y0 + (rh - tip) / 2 + num * 0.35, f"{i + 1:02d}", num, fill=fam["white"],
+                bold=True, anchor="middle")
+    heads = [data.get("label_header", "단계")]
+    weights = [1.0]
+    cols: list[Callable[[dict[str, Any]], dict[str, Any]]] = [lambda it: _tc(it["label"])]
+    if any(it.get("period") for it in items):
+        heads.append(data.get("period_header", "기간"))
+        weights.append(0.6)
+        cols.append(lambda it: _tc(it.get("period", "")))
+    if any(_desc_text(it) for it in items):
+        heads.append(data.get("desc_header", "주요 내용"))
+        weights.append(2.8)
+        cols.append(lambda it: _tc(_desc_text(it)))
+    tx = X + tw + body * 0.5
+    widths = [(X + W - tx) * w / sum(weights) for w in weights]
+    rows = [[_tc(h) for h in heads]] + [[col(it) for col in cols] for it in items]
+    _native_table(cv, fit, tx, Y, widths, [hh] + [rh] * n, rows, what="단계 표")
+
+
+def draw_timeline(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
+    X, Y, W, H = box
+    small, body, head = _fs(cv)
+    fam = cv.fam
+    items = data["items"]
+    n = len(items)
+    periods = any(it.get("period") for it in items)
+    r = body * 0.45
+    gap = body * 0.6
+    cw = (W - gap * (n - 1)) / n
+    ay = Y + (head * 1.7 if periods else 0.0) + r
+    py = ay + r + body * 0.9
+    cv.rect("timeline-axis", X, ay - 1.5, W, 3, fill=fam["mid"])
+    boxes = []
+    for i, it in enumerate(items):
+        x = X + i * (cw + gap)
+        cx = x + cw / 2
+        if it.get("period"):
+            cv.text("timeline-period", cx, Y + head * 0.78, str(it["period"]), head, fill=fam["accent"], bold=True,
+                    anchor="middle")
+        cv.line("timeline-tick", cx, ay + r, cx, py, fam["mid"], sw=1.2)
+        _circle(cv, "timeline-dot", cx, ay, r, fam["accent"] if i == n - 1 else fam["navy"])
+        boxes.append({"x": x, "y": py, "w": cw, "h": Y + H - py, "title": it["label"], "text": _desc_text(it),
+                      "bar": True})
+    _titled_boxes(cv, fit, "timeline-box", boxes, what="일정 상자")
+
+
+def draw_cards(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
+    X, Y, W, H = box
+    small, body, head = _fs(cv)
+    items = data["items"]
+    n = len(items)
+    per = n if n <= 5 else math.ceil(n / 2)
+    bands = [items[i:i + per] for i in range(0, n, per)]
+    gap = body * 0.6
+    bh = (H - gap * (len(bands) - 1)) / len(bands)
+    hh = body * 2.4
+    size: Optional[float] = None
+    # Before/after items read as two rows under each card head, not as one "a → b" sentence.
+    paired = all(it.get("a") and it.get("b") and not it.get("desc") for it in items)
+    names = data.get("columns") or ["현행", "목표"]
+    k = 0
+    for b, members in enumerate(bands):
+        heads, bodies = [], []
+        for it in members:
+            k += 1
+            badge = it.get("value_label") or f"{k:02d}"
+            heads.append(_tc(f"{badge} {it['label']}"))
+            bodies.append(_tc(_desc_text(it)))
+        m = len(members)
+        y = Y + b * (bh + gap)
+        if paired:
+            key_w = W * 0.12
+            rows = [[_tc("구분")] + heads] + [[_tc(str(name))] + [_tc(it[key]) for it in members]
+                                             for name, key in zip(names, ("a", "b"))]
+            size = _native_table(cv, fit, X, y, [key_w] + [(W - key_w) / m] * m, [hh] + [(bh - hh) / 2] * 2, rows,
+                                 what="카드", size=size)
+            continue
+        size = _native_table(cv, fit, X, y, [W / m] * m, [hh, bh - hh], [heads, bodies],
+                             key_cols=0, what="카드", size=size)
+
+
+def draw_table(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
+    items = data["items"]
+    if all(it.get("group") for it in items) and not data.get("columns"):
+        _draw_group_table(cv, data, box, fit)
+        return
+    X, Y, W, H = box
+    small, body, head = _fs(cv)
+    unit = data.get("unit", "")
+    axes = data.get("axes") or {}
+    pair = data.get("columns") or []
+    has_xy = all(it.get("x") is not None and it.get("y") is not None for it in items)
+    has_value = all(it.get("value") is not None for it in items)
+    heads = [data.get("label_header", "구분")]
+    weights = [1.0]
+    cols: list[Callable[[dict[str, Any]], dict[str, Any]]] = [lambda it: _tc(it["label"])]
+    if len(pair) >= 2 and any(it.get("a") or it.get("b") for it in items):
+        heads += [str(pair[0]), str(pair[1])]
+        weights += [1.8, 1.8]
+        cols += [lambda it: _tc(it.get("a", "")), lambda it: _tc(it.get("b", ""))]
+    elif any(_desc_text(it) for it in items) or not (has_xy or has_value):
+        heads.append(data.get("desc_header", "내용"))
+        weights.append(2.8)
+        cols.append(lambda it: _tc(_desc_text(it)))
+    if has_xy:
+        heads += [axes.get("y", "Y"), axes.get("x", "X")]
+        weights += [0.6, 0.6]
+        cols += [lambda it: _tc(f"{float(it['y']):g}"), lambda it: _tc(f"{float(it['x']):g}")]
+    if has_value:
+        heads.append(data.get("value_header") or (f"값({unit})" if unit else "값"))
+        weights.append(0.7)
+        cols.append(lambda it: _tc(f"{float(it['value']):,g}{'' if unit else it.get('unit', '')}"))
+    n = len(items)
+    hh = body * 2.4
+    widths = [W * w / sum(weights) for w in weights]
+    rows = [[_tc(h) for h in heads]] + [[col(it) for col in cols] for it in items]
+    _native_table(cv, fit, X, Y, widths, [hh] + [(H - hh) / n] * n, rows, what="표")
+
+
+def _draw_group_table(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
+    X, Y, W, H = box
+    small, body, head = _fs(cv)
+    items = data["items"]
+    with_desc = any(_desc_text(it) for it in items)
+    weights = [0.2, 0.3, 0.5] if with_desc else [0.24, 0.76]
+    heads = [data.get("group_header", "구분"), data.get("label_header", "항목")]
+    if with_desc:
+        heads.append(data.get("desc_header", "내용"))
+    rows: list[list[Optional[dict[str, Any]]]] = [[_tc(h) for h in heads]]
+    for g, members in _groups(items):
+        for j, it in enumerate(members):
+            row: list[Optional[dict[str, Any]]] = [_tc(g, row_span=len(members)) if j == 0 else None,
+                                                   _tc(it["label"])]
+            if with_desc:
+                row.append(_tc(_desc_text(it)))
+            rows.append(row)
+    n = len(items)
+    hh = body * 2.4
+    _native_table(cv, fit, X, Y, [W * w for w in weights], [hh] + [(H - hh) / n] * n, rows, what="묶음 표")
+
+
+def draw_hub(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
+    X, Y, W, H = box
+    small, body, head = _fs(cv)
+    fam = cv.fam
+    items = data["items"]
+    hw = W * 0.2
+    link = body * 2.6
+    nw = (W - hw - 2 * link) / 2
+    hx = X + nw + link
+    hub_h = head * 4.8
+    hy = Y + (H - hub_h) / 2
+    gap = body * 0.6
+    boxes = []
+    for side, members in (("left", items[0::2]), ("right", items[1::2])):
+        m = len(members)
+        if not m:
+            continue
+        nh = (H - gap * (m - 1)) / m
+        for j, it in enumerate(members):
+            x = X if side == "left" else X + W - nw
+            y = Y + j * (nh + gap)
+            mid = y + nh / 2
+            cv.line("hub-link", x + nw if side == "left" else x, mid, hx if side == "left" else hx + hw,
+                    min(max(mid, hy + head), hy + hub_h - head), fam["mid"], sw=1.2)
+            boxes.append({"x": x, "y": y, "w": nw, "h": nh, "title": it["label"], "text": _desc_text(it), "bar": True})
+    name = data.get("hub") or re.split(r"\s[–-]\s", re.sub(r"^[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩIVX]+\.\s*", "",
+                                                            str(data.get("title", ""))))[-1]
+    _label_rect(cv, "hub-core", hx, hy, hw, hub_h, fam["navy"], rx=8)
+    _block(cv, "hub-core-text", hx + hw / 2, hy, hub_h, fit.lines(name, head, hw - body * 1.6, 3, bold=True), head,
+           _snap(head * 1.25), fill=fam["white"], bold=True, anchor="middle")
+    _titled_boxes(cv, fit, "hub-node", boxes, what="허브 상자")
+
+
 def draw_tree(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
     X, Y, W, H = box
     small, body, head = _fs(cv)
-    groups = _groups(data["items"])
-    root_w = W * 0.2
-    grp_w = W * 0.22
-    leaf_x = X + root_w + grp_w + body * 4
-    leaf_w = X + W - leaf_x
-    total = sum(len(g[1]) for g in groups)
-    unit = H / total
-    root = fit.lines(data.get("root") or data.get("title", ""), head, root_w - body * 1.6, 3, bold=True)
-    cv.rect("tree-root", X, Y + H / 2 - head * 2.4, root_w, head * 4.8, fill=cv.fam["navy"])
-    cv.text_block("tree-root-text", X + root_w / 2, Y + H / 2 - head * 2.4, root, head, head * 4.8,
-                  fill=cv.fam["white"], bold=True, anchor="middle", leading=1.15)
-    gx = X + root_w + body * 2
-    y = Y
-    for g, members in groups:
-        gh = unit * len(members)
-        gy = y + gh / 2
-        cv.path("tree-link", f"M{X + root_w:.1f},{Y + H / 2:.1f} H{gx - body:.1f} V{gy:.1f} H{gx:.1f}", cv.fam["mid"])
-        bh = min(gh - body * 0.6, head * 3.4)
-        cv.rect("tree-group", gx, gy - bh / 2, grp_w, bh, fill=cv.fam["accent"])
-        gl = fit.lines(g or "—", body, grp_w - body * 1.2, 2, bold=True)
-        cv.text_block("tree-group-text", gx + grp_w / 2, gy - bh / 2, gl, body, bh, fill=cv.fam["white"], bold=True,
-                      anchor="middle", leading=1.15)
-        for k, it in enumerate(members):
-            ly = y + unit * k
-            lc = ly + unit / 2
-            cv.path("tree-leaf-link", f"M{gx + grp_w:.1f},{gy:.1f} H{leaf_x - body * 2:.1f} V{lc:.1f} H{leaf_x:.1f}",
-                    cv.fam["rule"], 1)
-            cv.rect("tree-leaf", leaf_x, ly + body * 0.2, leaf_w, unit - body * 0.4, fill=cv.fam["zebra"])
-            max_l = max(1, int((unit - body * 0.6) / (body * 1.3)))
-            txt = it["label"] + (f" — {_desc_lines(it)}" if _desc_lines(it) else "")
-            lines = fit.lines(txt, body, leaf_w - body * 1.4, max_l)
-            cv.text_block("tree-leaf-text", leaf_x + body * 0.7, ly + body * 0.2, lines, body, unit - body * 0.4)
-        y += gh
+    fam = cv.fam
+    items = data["items"]
+    n = len(items)
+    rw, gw, link = W * 0.15, W * 0.2, body * 1.6
+    x2 = X + rw + link
+    x3 = x2 + gw + link
+    lw = X + W - x3
+    gap = body * 0.5
+    lh = (H - gap * (n - 1)) / n
+    pad_x, pad_y = body * 0.7, body * 0.35
+    texts = {id(it): it["label"] + (f" – {_desc_lines(it)}" if _desc_lines(it) else "") for it in items}
+    size = _fit_size(cv, fit, [(lh, [(t, lw - 2 * pad_x, False) for t in texts.values()])], pad=pad_y, what="트리 상자")
+    cap = _room(lh, size, pad_y)
+    wrapped = {key: _lines(fit, t, size, lw - 2 * pad_x, cap) for key, t in texts.items()}
+    pitch = _pitch(max(len(v) for v in wrapped.values()), size, lh, pad_y)
+    node_pitch = _snap(head * 1.25)
+
+    def node(name: str, nx: float, mid: float, nw: float, avail: float, fill: str, lines: list[str]) -> None:
+        """A tree node sized to its label: a tall box around a short label reads as empty (CB08)."""
+        block = node_pitch * len(lines)
+        nh = avail if block >= 0.66 * avail else (block / 0.66 if len(lines) > 1 else min(avail, lh))
+        _label_rect(cv, name, nx, mid - nh / 2, nw, nh, fill)
+        _block(cv, f"{name}-text", nx + nw / 2, mid - nh / 2, nh, lines, head, node_pitch,
+               fill=fam["white"], bold=True, anchor="middle")
+
+    root = data.get("root") or data.get("title", "")
+    node("tree-root", X, Y + H / 2, rw, H, fam["navy"], fit.lines(root, head, rw - body * 1.2, 4, bold=True))
+    trunk1, trunk2 = X + rw + link / 2, x2 + gw + link / 2
+    mids: list[float] = []
+    idx = 0
+    for g, members in _groups(items):
+        m = len(members)
+        gy = Y + idx * (lh + gap)
+        gh = m * lh + (m - 1) * gap
+        mids.append(gy + gh / 2)
+        cv.line("tree-link", trunk1, gy + gh / 2, x2, gy + gh / 2, fam["mid"], sw=1.2)
+        cv.line("tree-link", x2 + gw, gy + gh / 2, trunk2, gy + gh / 2, fam["mid"], sw=1.2)
+        node("tree-group", x2, gy + gh / 2, gw, gh, fam["accent"],
+             fit.lines(g or "–", head, gw - body * 1.2, 3, bold=True))
+        first = Y + idx * (lh + gap) + lh / 2
+        for it in members:
+            y = Y + idx * (lh + gap)
+            cv.line("tree-link", trunk2, y + lh / 2, x3, y + lh / 2, fam["mid"], sw=1.2)
+            cv.rect("tree-leaf", x3, y, lw, lh, fill=fam["zebra"])
+            _block(cv, "tree-leaf-text", x3 + pad_x, y, lh, wrapped[id(it)], size, pitch, fill=fam["text"])
+            idx += 1
+        if m > 1:
+            cv.line("tree-trunk", trunk2, first, trunk2, Y + (idx - 1) * (lh + gap) + lh / 2, fam["mid"], sw=1.2)
+    cv.line("tree-link", X + rw, Y + H / 2, trunk1, Y + H / 2, fam["mid"], sw=1.2)
+    cv.line("tree-trunk", trunk1, min(mids + [Y + H / 2]), trunk1, max(mids + [Y + H / 2]), fam["mid"], sw=1.2)
 
 
 def draw_layers(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
+    """Stacked bands: a coloured layer label on the left, member boxes with a pinned heading."""
     X, Y, W, H = box
     small, body, head = _fs(cv)
+    fam = cv.fam
     groups = _groups(data["items"])
     k = len(groups)
     gap = body * 0.5
     bh = (H - gap * (k - 1)) / k
     lab_w = W * 0.2
+    described = any(_desc_lines(it) for it in data["items"])
+    boxes = []
     for i, (g, members) in enumerate(groups):
         y = Y + i * (bh + gap)
-        fill = [cv.fam["navy"], cv.fam["accent"], cv.fam["light"], cv.fam["mid"]][min(i, 3)]
-        dark = fill in (cv.fam["navy"], cv.fam["accent"])
-        cv.rect("layer-label", X, y, lab_w, bh, fill=fill)
+        fill = [fam["navy"], fam["accent"], fam["light"], fam["mid"]][min(i, 3)]
+        _label_rect(cv, "layer-label", X, y, lab_w, bh, fill)
         gl = fit.lines(g or "—", head, lab_w - body * 1.2, 2, bold=True)
         cv.text_block("layer-label-text", X + lab_w / 2, y, gl, head, bh,
-                      fill=cv.fam["white"] if dark else cv.fam["navy"], bold=True, anchor="middle", leading=1.15)
-        cv.rect("layer-band", X + lab_w, y, W - lab_w, bh, fill=cv.fam["zebra"])
+                      fill=fam["white"] if _is_dark(fill) else fam["navy"], bold=True, anchor="middle", leading=1.15)
+        cv.rect("layer-band", X + lab_w, y, W - lab_w, bh, fill=fam["zebra"])
         m = len(members)
         cw = (W - lab_w - body * (m + 1)) / m
         for j, it in enumerate(members):
             x = X + lab_w + body + j * (cw + body)
-            cv.rect("layer-cell", x, y + body * 0.5, cw, bh - body, fill=cv.fam["white"], stroke=cv.fam["panel"])
-            max_l = max(1, int((bh - body * 1.6) / (body * 1.3)))
-            txt = it["label"] if not _desc_lines(it) else f"{it['label']}: {_desc_lines(it)}"
-            lines = fit.lines(txt, body, cw - body * 1.2, max_l)
-            cv.text_block("layer-cell-text", x + cw / 2, y + body * 0.5, lines, body, bh - body, anchor="middle")
+            if described:
+                boxes.append({"x": x, "y": y + body * 0.5, "w": cw, "h": bh - body, "title": it["label"],
+                              "text": _desc_text(it), "fill": fam["white"], "stroke": fam["panel"]})
+                continue
+            cv.rect("layer-cell", x, y + body * 0.5, cw, bh - body, fill=fam["white"], stroke=fam["panel"])
+            cv.text_block("layer-cell-text", x + cw / 2, y + body * 0.5, fit.lines(it["label"], body, cw - body * 1.2, 2),
+                          body, bh - body, anchor="middle")
+    if boxes:
+        # One call for every layer, so all member boxes share a body size (CB12).
+        _titled_boxes(cv, fit, "layer-cell", boxes, what="계층 상자")
 
 
 def draw_two_column(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
     X, Y, W, H = box
     small, body, head = _fs(cv)
+    fam = cv.fam
     items = data["items"]
-    cols = data.get("columns", ["현행", "목표"])
-    lab_w = W * 0.18
-    arrow = body * 2.4
-    cw = (W - lab_w - arrow - body) / 2
-    xa = X + lab_w + body * 0.5
+    n = len(items)
+    names = data.get("columns") or ["현행", "목표"]
+    hh = body * 2.4
+    # The gap keeps a column header and the box under it from reading as a shape-built table (O04).
+    gap = max(8.0, body * 0.6)
+    rh = (H - hh - gap * n) / n
+    # A row too tall for two lines at the largest body size (CB08 box fill) carries the row
+    # label as a pinned heading inside both boxes instead of a label column.
+    titled = rh > 5.6 * _snap(body + 2 * PT)
+    lab_w, sep, arrow = (0.0, 0.0, body * 2.4) if titled else (W * 0.16, 8.0, body * 2.4)
+    cw = (W - lab_w - sep - arrow) / 2
+    xa = X + lab_w + sep
     xb = xa + cw + arrow
-    hh = head * 2.4
-    cv.rect("cmp-head-a", xa, Y, cw, hh, fill=cv.fam["neutral"])
-    cv.rect("cmp-head-b", xb, Y, cw, hh, fill=cv.fam["navy"])
-    cv.text("cmp-head-a-text", xa + cw / 2, Y + hh / 2 + head * 0.35, cols[0], head, fill=cv.fam["white"], bold=True, anchor="middle")
-    cv.text("cmp-head-b-text", xb + cw / 2, Y + hh / 2 + head * 0.35, cols[1], head, fill=cv.fam["white"], bold=True, anchor="middle")
-    row = (H - hh - body * 0.5) / len(items)
+    pad_x, pad_y = body * 0.7, body * 0.35
+    for x, name, fill in ((xa, names[0], fam["light"]), (xb, names[1], fam["navy"])):
+        _label_rect(cv, "column-head", x, Y, cw, hh, fill)
+        cv.text("column-head-text", x + cw / 2, Y + hh / 2 + body * 0.35, str(name), body,
+                fill=fam["white"] if _is_dark(fill) else fam["navy"], bold=True, anchor="middle")
+    if titled:
+        boxes = []
+        for i, it in enumerate(items):
+            y = Y + hh + gap + i * (rh + gap)
+            boxes.append({"x": xa, "y": y, "w": cw, "h": rh, "title": it["label"], "text": it.get("a", ""),
+                          "fill": fam["zebra"], "ink": fam["light"], "body_ink": fam["muted"]})
+            boxes.append({"x": xb, "y": y, "w": cw, "h": rh, "title": it["label"], "text": it.get("b", ""),
+                          "fill": fam["white"], "stroke": fam["accent"]})
+            ax, mid = xa + cw + arrow * 0.3, y + rh / 2
+            cv.poly("column-arrow", [(ax, mid - body * 0.6), (xb - arrow * 0.25, mid), (ax, mid + body * 0.6)],
+                    fam["accent"])
+        _titled_boxes(cv, fit, "column-box", boxes, what="비교 상자")
+        return
+    inner = cw - 2 * pad_x
+    size = _fit_size(cv, fit, [(rh, [(it.get("a", ""), inner, False), (it.get("b", ""), inner, False)]) for it in items],
+                     pad=pad_y, what="비교 상자")
+    cap = _room(rh, size, pad_y)
     for i, it in enumerate(items):
-        y = Y + hh + body * 0.5 + i * row
-        lab = fit.lines(it["label"], body, lab_w - body * 0.4, 3, bold=True)
-        cv.text_block("cmp-label", X, y, lab, body, row, fill=cv.fam["navy"], bold=True, leading=1.2)
-        max_l = max(1, int((row - body * 0.8) / (body * 1.3)))
-        cv.rect("cmp-a", xa, y + body * 0.2, cw, row - body * 0.4, fill=cv.fam["zebra"])
-        cv.rect("cmp-b", xb, y + body * 0.2, cw, row - body * 0.4, fill=cv.fam["pale"])
-        cv.text_block("cmp-a-text", xa + body * 0.7, y, fit.lines(it.get("a", ""), body, cw - body * 1.4, max_l), body, row)
-        cv.text_block("cmp-b-text", xb + body * 0.7, y, fit.lines(it.get("b", ""), body, cw - body * 1.4, max_l), body, row,
-                      fill=cv.fam["navy"])
-        ax = xa + cw + body * 0.5
-        cy = y + row / 2
-        cv.poly("cmp-arrow", [(ax, cy - body * 0.6), (ax + arrow - body, cy), (ax, cy + body * 0.6)], cv.fam["accent"])
+        y = Y + hh + gap + i * (rh + gap)
+        _label_rect(cv, "column-label", X, y, lab_w, rh, fam["pale"])
+        _block(cv, "column-label-text", X + lab_w / 2, y, rh, fit.lines(it["label"], size, lab_w - body * 1.2, 3, bold=True),
+               size, fill=fam["navy"], bold=True, anchor="middle")
+        la = _lines(fit, it.get("a", ""), size, inner, cap)
+        lb = _lines(fit, it.get("b", ""), size, inner, cap)
+        pitch = _pitch(max(len(la), len(lb)), size, rh, pad_y)
+        cv.rect("column-a", xa, y, cw, rh, fill=fam["zebra"])
+        _block(cv, "column-a-text", xa + pad_x, y, rh, la, size, pitch, fill=fam["muted"])
+        cv.rect("column-b", xb, y, cw, rh, fill=fam["white"], stroke=fam["accent"], sw=1.2)
+        _block(cv, "column-b-text", xb + pad_x, y, rh, lb, size, pitch, fill=fam["text"])
+        ax, mid = xa + cw + arrow * 0.3, y + rh / 2
+        cv.poly("column-arrow", [(ax, mid - body * 0.6), (xb - arrow * 0.25, mid), (ax, mid + body * 0.6)], fam["accent"])
 
 
 def draw_matrix(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
     X, Y, W, H = box
     small, body, head = _fs(cv)
-    axes = data.get("axes", {"x": "x", "y": "y"})
+    fam = cv.fam
     items = data["items"]
-    gx, gy, gw, gh = X + body * 3, Y, min(W * 0.58, H * 1.4), H - body * 2.6
-    hi = data.get("scale", 5)
-    for r in range(2):
-        for c in range(2):
-            fill = cv.fam["panel"] if (r, c) == (0, 1) else cv.fam["zebra"]
-            cv.rect("mx-cell", gx + c * gw / 2, gy + r * gh / 2, gw / 2, gh / 2, fill=fill, stroke=cv.fam["white"], sw=2)
-    for q, (qx, qy) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
-        label = (data.get("quadrants") or [None] * 4)[q]
-        if label:
-            cv.text("mx-quadrant", gx + qx * gw / 2 + body * 0.5, gy + qy * gh / 2 + small * 1.5, label, small,
-                    fill=cv.fam["muted"], bold=True)
-    cv.text("mx-x-axis", gx + gw / 2, gy + gh + body * 1.9, f"{axes['x']} →", body, fill=cv.fam["navy"], bold=True, anchor="middle")
-    cv.text("mx-y-axis", X, gy + gh / 2, axes["y"], body, fill=cv.fam["navy"], bold=True)
-    cv.text("mx-y-high", X, gy + small, "높음", small, fill=cv.fam["muted"])
-    cv.text("mx-y-low", X, gy + gh - small * 0.3, "낮음", small, fill=cv.fam["muted"])
-    lx = gx + gw + body * 2
-    lw = X + W - lx
-    row = min(body * 3.2, gh / max(1, len(items)))
+    axes = data.get("axes") or {}
+    hi = float(data.get("scale", 5))
+    quads = list(data.get("quadrants") or []) + ["", "", "", ""]
+    gx, gy = X, Y + body * 1.6
+    gw, gh = W * 0.46, H - body * 3.2
+    cv.text("matrix-y", X, Y + body * 0.78, f"↑ {axes.get('y', 'Y')}", body, fill=fam["muted"], bold=True)
+    cv.text("matrix-x", gx + gw, Y + H - body * 0.16, f"{axes.get('x', 'X')} →", body, fill=fam["muted"], bold=True,
+            anchor="end")
+    for q in range(4):
+        col, row = q % 2, q // 2
+        qx, qy = gx + col * gw / 2, gy + row * gh / 2
+        prime = q == 1
+        _label_rect(cv, "matrix-quadrant", qx, qy, gw / 2, gh / 2, fam["pale"] if prime else fam["white"],
+                    stroke=fam["rule"])
+        if quads[q]:
+            cv.text("matrix-quadrant-label", qx + (gw / 2 - 8 if col else 8),
+                    qy + small * 1.4 if row == 0 else qy + gh / 2 - small * 0.7, str(quads[q]), small,
+                    fill=fam["navy"] if prime else fam["muted"], bold=True, anchor="end" if col else "start")
+    r = body * 0.85
     for i, it in enumerate(items):
-        px = gx + (float(it["x"]) - 0.5) / hi * gw
-        py = gy + gh - (float(it["y"]) - 0.5) / hi * gh
-        r = body * 0.95
-        cv.rect("mx-dot", px - r, py - r, 2 * r, 2 * r, fill=cv.fam["accent"], rx=r)
-        cv.text("mx-dot-no", px, py + small * 0.35, str(i + 1), small, fill=cv.fam["white"], bold=True, anchor="middle")
-        y = gy + i * row
-        cv.text("mx-legend-no", lx, y + body, f"{i + 1}", body, fill=cv.fam["accent"], bold=True)
-        lines = fit.lines(it["label"] + (f" — {_desc_lines(it)}" if _desc_lines(it) else ""), small, lw - body * 1.6,
-                          max(1, int(row / (small * 1.3))))
-        cv.items("mx-legend", lx + body * 1.4, y + body, lines, small, leading=1.25)
+        px = min(max(gx + (float(it["x"]) - 0.5) / hi * gw, gx + r), gx + gw - r)
+        py = min(max(gy + gh - (float(it["y"]) - 0.5) / hi * gh, gy + r), gy + gh - r)
+        _circle(cv, "matrix-dot", px, py, r, fam["accent"])
+        cv.text("matrix-dot-number", px, py + small * 0.35, str(i + 1), small, fill=fam["white"], bold=True,
+                anchor="middle")
+    with_desc = any(_desc_text(it) for it in items)
+    heads = ["번호", data.get("label_header", "항목"), data.get("desc_header", "내용") if with_desc else "점수"]
+    rows = [[_tc(h) for h in heads]]
+    for i, it in enumerate(items):
+        score = f"{axes.get('y', 'Y')} {float(it['y']):g} · {axes.get('x', 'X')} {float(it['x']):g}"
+        rows.append([_tc(str(i + 1)), _tc(it["label"]), _tc(_desc_text(it) or score)])
+    lx = gx + gw + body * 1.2
+    weights = [0.35, 1.2, 2.2]
+    n = len(items)
+    hh = body * 2.4
+    _native_table(cv, fit, lx, Y, [(X + W - lx) * w / sum(weights) for w in weights], [hh] + [(H - hh) / n] * n, rows,
+                  what="범례 표")
 
 
 def _bar_value(it: dict[str, Any]) -> float:
@@ -586,90 +970,110 @@ def _bar_value(it: dict[str, Any]) -> float:
 def draw_bars(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
     X, Y, W, H = box
     small, body, head = _fs(cv)
-    items = data["items"]
+    fam = cv.fam
+    items = list(data["items"])
+    unit = data.get("unit", "")
+    axes = data.get("axes") or {}
     scored = any(it.get("value") is None for it in items)
-    if scored:  # matrix content: rank by effect × ease
-        items = sorted(items, key=_bar_value, reverse=True)
-        axes = data.get("axes", {"x": "x", "y": "y"})
-        cv.text("bar-note", X + W, Y + small, f"점수 = {axes['y']} × {axes['x']}", small, fill=cv.fam["muted"], anchor="end")
-    vmax = max(_bar_value(it) for it in items) or 1
-    lab_w = W * 0.24
-    val_w = body * 7
-    bar_x = X + lab_w
-    bar_w = W - lab_w - val_w
-    top = Y + (small * 2 if scored else 0)
-    row = min((Y + H - top) / len(items), head * 4.2)
-    top += (Y + H - top - row * len(items)) / 2
-    unit = data.get("unit") or items[0].get("unit", "")
+    top = 0.0
+    if scored:
+        items.sort(key=_bar_value, reverse=True)
+        top = small * 1.8
+        cv.text("bar-note", X + W, Y + small * 0.78, f"점수 = {axes.get('y', 'Y')} × {axes.get('x', 'X')}", small,
+                fill=fam["muted"], anchor="end")
+    n = len(items)
+    gap = body * 0.6
+    rh = (H - top - gap * (n - 1)) / n
+    lab_w, val_w = W * 0.22, W * 0.12
+    bx = X + lab_w
+    track = W - lab_w - val_w
+    peak = max(_bar_value(it) for it in items) or 1.0
     for i, it in enumerate(items):
-        y = top + i * row
-        desc = fit.lines(_desc_lines(it), small, bar_w + val_w - body, 1) if _desc_lines(it) else []
-        bh = min(row * 0.42, body * 2)
-        group = bh + (small * 1.7 if desc else 0)
-        by = y + (row - group) / 2
-        lab = fit.lines(it["label"], body, lab_w - body, 2, bold=True)
-        cv.text_block("bar-label", X, by, lab, body, bh, fill=cv.fam["navy"], bold=True, leading=1.15)
-        w = max(2.0, bar_w * _bar_value(it) / vmax)
-        cv.rect("bar", bar_x, by, w, bh, fill=cv.fam["accent"] if i == 0 else cv.fam["light"])
-        val = (f"{_bar_value(it):.1f}" if scored else f"{_bar_value(it):,g}{it.get('unit', unit)}")
-        cv.text("bar-value", bar_x + w + body * 0.5, by + bh / 2 + body * 0.35, val, body, fill=cv.fam["navy"], bold=True)
+        y = Y + top + i * (rh + gap)
+        v = _bar_value(it)
+        desc = _lines(fit, _desc_lines(it), small, track - body * 1.2, 2) if _desc_lines(it) else []
+        bar_h = min(rh * 0.42, 56.0)
+        block = bar_h + (body * 0.5 + small * (1 + 1.3 * (len(desc) - 1)) if desc else 0.0)
+        by = y + (rh - block) / 2
+        # The track is the empty part of the bar only: the description sits under it on the page,
+        # not inside a filled box (a two-line description in a row-high track read as a thin box, CB08).
+        _label_rect(cv, "bar-track", bx, by, track, bar_h, fam["zebra"])
+        cv.rect("bar", bx, by, max(track * v / peak, 2.0), bar_h, fill=fam["accent"] if v == peak else fam["navy"])
+        _block(cv, "bar-label", X, by, bar_h, fit.lines(it["label"], body, lab_w - body, 2, bold=True), body,
+               fill=fam["navy"], bold=True)
+        value = f"{v:.1f}" if scored else f"{v:,g}{unit}"
+        cv.text("bar-value", X + W, by + bar_h / 2 + head * 0.35, value, head, fill=fam["navy"], bold=True, anchor="end")
         if desc:
-            cv.text("bar-desc", bar_x, by + bh + small * 1.4, desc, small, fill=cv.fam["muted"])
-        if i:
-            cv.line("bar-rule", X, y, X + W, y, cv.fam["rule"], 0.5)
+            cv.text("bar-desc", bx + body * 0.6, by + bar_h + body * 0.5 + small * 0.86, desc, small, fill=fam["muted"],
+                    leading=1.3)
+    cv.line("bar-axis", bx, Y + top, bx, Y + H, fam["navy"], sw=1.2)
 
 
 def draw_kpi(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
+    """Tiles: label and big number in the upper part, the description filling the part under the rule."""
     X, Y, W, H = box
     small, body, head = _fs(cv)
+    fam = cv.fam
     items = data["items"]
     n = len(items)
-    gap = body
+    gap = pad = body
     cw = (W - gap * (n - 1)) / n
+    inner = cw - 2 * pad
     big = min(head * 3.2, cw / 4.2)
+    labels = [fit.lines(it["label"], head, inner, 2, bold=True) for it in items]
+    top = Y + pad + 4 + head * (1 + 1.2 * (max(len(ls) for ls in labels) - 1))
+    split = Y + H * 0.56
+    area = Y + H - split - 2 * pad
+    descs = [_desc_text(it) for it in items]
+    # Unit and description share one size in every tile, so sibling tiles read as one size (CB12).
+    size = _snap(body)
+    if any(descs):
+        size = _fit_size(cv, fit, [(area, [(d, inner, False) for d in descs])], floor=0.55, pad=0, what="지표 상자")
+    wrapped = [_lines(fit, d, size, inner, _room(area, size, 0)) for d in descs]
+    pitch = _pitch(max(len(w) for w in wrapped), size, area, 0)
     for i, it in enumerate(items):
         x = X + i * (cw + gap)
-        cv.rect("kpi-box", x, Y, cw, H, fill=cv.fam["zebra"])
-        cv.rect("kpi-bar", x, Y, cw, 4, fill=cv.fam["accent"])
-        cv.text("kpi-label", x + cw / 2, Y + head * 2.4, fit.lines(it["label"], head, cw - body * 2, 2, bold=True), head,
-                fill=cv.fam["navy"], bold=True, anchor="middle", leading=1.15)
-        val = f"{float(it['value']):,g}"
-        cv.text("kpi-value", x + cw / 2, Y + H * 0.48, val, big, fill=cv.fam["accent"], bold=True, anchor="middle")
-        if it.get("unit") or data.get("unit"):
-            cv.text("kpi-unit", x + cw / 2, Y + H * 0.48 + head * 1.5, it.get("unit") or data["unit"], head, fill=cv.fam["muted"], anchor="middle")
-        max_l = max(1, int((H * 0.36 - body) / (body * 1.3)))
-        desc = fit.lines(_desc_lines(it), body, cw - body * 2, max_l)
-        cv.items("kpi-desc", x + cw / 2, Y + H * 0.66, desc, body, anchor="middle")
+        cx = x + cw / 2
+        cv.rect("kpi-box", x, Y, cw, H, fill=fam["zebra"])
+        cv.rect("kpi-bar", x, Y, cw, 4, fill=fam["accent"])
+        cv.text("kpi-label", cx, Y + pad + 4 + head * 0.86, labels[i], head,
+                fill=fam["navy"], bold=True, anchor="middle", leading=1.2)
+        unit = it.get("unit") or data.get("unit")
+        base = top + (split - top - big - (size * 1.6 if unit else 0)) / 2 + big * 0.82
+        cv.text("kpi-value", cx, base, f"{float(it['value']):,g}", big, fill=fam["accent"], bold=True, anchor="middle")
+        if unit:
+            cv.text("kpi-unit", cx, base + size * 1.6, str(unit), size, fill=fam["muted"], anchor="middle")
+        if wrapped[i] != [""]:
+            cv.line("kpi-rule", x + pad, split, x + cw - pad, split, fam["panel"])
+            _block(cv, "kpi-desc", cx, split + pad, area, wrapped[i], size, pitch, anchor="middle")
 
 
 def draw_chain(cv: Canvas, data: dict[str, Any], box, fit: Fit) -> None:
     X, Y, W, H = box
     small, body, head = _fs(cv)
+    fam = cv.fam
     items = data["items"]
     n = len(items)
     arrow = body * 2.6
     cw = (W - arrow * (n - 1)) / n
-    bh = min(H * 0.36, head * 6)
-    descs = [fit.lines(_desc_lines(it), body, cw - body * 0.6, 5) for it in items]
-    desc_h = body * 1.32 * max(len(d) for d in descs) if any(descs) else 0
-    by = Y + max(small * 2, (H - (bh + body * 1.8 + desc_h)) / 2)
+    hh = body * 2.4
+    # Each link is a heading cell over a body cell (CB15): the heading stays on top and the
+    # description fills the cell below it, left-aligned, instead of both sharing one centred box.
+    # A link is a table of its own, so the deck check judges every link by itself (CB09).
+    size = _fit_size(cv, fit, [(H - hh, [(_desc_text(it), cw - 2 * TABLE_INSET, False)]) for it in items],
+                     floor=ROW_FILL, pad=CELL_PAD, what="인과 상자", deck_slack=2 * (TABLE_INSET - CELL_PAD))
     for i, it in enumerate(items):
-        x = X + i * (cw + arrow)
         last = i == n - 1
-        cv.rect("chain-box", x, by, cw, bh, fill=cv.fam["navy"] if last else cv.fam["panel"], rx=4)
-        lab = fit.lines(it["label"], head, cw - body * 1.6, 3, bold=True)
-        cv.text_block("chain-label", x + cw / 2, by, lab, head, bh, fill=cv.fam["white"] if last else cv.fam["navy"],
-                      bold=True, anchor="middle", leading=1.15)
+        x = X + i * (cw + arrow)
         tag = it.get("tag") or ("결과" if last else ("원인" if i == 0 else "영향"))
-        cv.text("chain-tag", x + cw / 2, by - small * 0.8, tag, small, fill=cv.fam["muted"], bold=True, anchor="middle")
+        rows = [[_tc(f"{tag} · {it['label']}")], [_tc(_desc_text(it), fill=fam["pale"] if last else "")]]
+        size = _native_table(cv, fit, x, Y, [cw], [hh, H - hh], rows, key_cols=0, what="인과 상자", size=size)
         if not last:
-            ax = x + cw + body * 0.3
-            cy = by + bh / 2
-            cv.poly("chain-arrow", [(ax, cy - body * 0.7), (ax + arrow - body * 0.6, cy), (ax, cy + body * 0.7)],
-                    cv.fam["accent"])
-        cv.items("chain-desc", x + cw / 2, by + bh + body * 1.8, descs[i], body, anchor="middle")
+            ax, cy = x + cw + body * 0.5, Y + H / 2
+            cv.poly("chain-arrow", [(ax, cy - body * 0.7), (ax + arrow - body, cy), (ax, cy + body * 0.7)], fam["accent"])
 
 
+# ---------------------------------------------------------------------------
 # name: (relations served, feasible(data) -> bool, draw, Korean description)
 FORMS: dict[str, tuple[tuple[str, ...], Callable[[dict], bool], Callable, str]] = {
     "chevron": (("sequence",), lambda d: 3 <= len(d["items"]) <= 6, draw_chevron, "가로 셰브런 단계 + 단계별 설명"),
@@ -775,6 +1179,115 @@ def check(data: dict[str, Any]) -> list[str]:
     return errors
 
 
+GOVERNING_SENTENCE = re.compile(r"(?<=[가-힣)\]%])[.!?]\s+(?=\S)")
+GOVERNING_MODES = {"one": (1, 1, 2), "two": (2, 2, 2), "multi": (3, 4, 5)}  # min·max sentences, max lines
+GOVERNING_PITCH = 1.4  # line pitch in em
+
+
+def governing_lines(root: ET.Element, data: dict[str, Any]) -> tuple[list[list[tuple[str, bool]]], float]:
+    """Lines of the governing message as (text, bold) runs, and the height the lines
+    after the first add. Three modes (content-principles-v32 §4.4): one sentence (up to
+    two lines), two sentences (one per line), several sentences (a paragraph whose first
+    sentence is the conclusion; the body below is the diagram)."""
+    raw = data.get("governing")
+    carrier = next((t for t in root.iter(f"{{{SVG_NS}}}text")
+                    if (t.get("id") or "").endswith("key-message-carrier")), None)
+    if not raw or carrier is None:
+        return [], 0.0
+    sents = [str(s).strip(" .") for s in raw] if isinstance(raw, list) else \
+        [s.strip(" .") for s in GOVERNING_SENTENCE.split(str(raw))]
+    sents = [s for s in sents if s]
+    mode = "one" if len(sents) == 1 else "two" if len(sents) == 2 else "multi"
+    declared = data.get("governing_mode")
+    low, high, max_lines = GOVERNING_MODES[mode]
+    if declared and declared != mode:
+        raise DiagramError(f"governing_mode {declared!r}인데 문장이 {len(sents)}개입니다(one 1 · two 2 · multi 3~4)")
+    if len(sents) > high:
+        raise DiagramError(f"거버닝은 최대 {high}문장입니다({len(sents)}문장) — 넘는 내용은 items로 옮기세요")
+    size = float(carrier.get("font-size", "22"))
+    bold = carrier.get("font-weight", "400") in ("700", "bold")
+    holder = next((g for g in root.iter(f"{{{SVG_NS}}}g") if carrier in list(g)), None)
+    bounds = (holder.get("data-pptx-placeholder-bounds") if holder is not None else None) or "0 0 900 0"
+    width = float(bounds.split()[2]) - 8
+    if mode == "one":
+        lines = [[(ln, bold)] for ln in wrap(sents[0], size, width, bold, max_lines)]
+    elif mode == "two":
+        lines = [[(ln, bold)] for s in sents for ln in wrap(s + ".", size, width, bold, 2)]  # over two lines → error below
+    else:
+        head = sents[0] + "."
+        flow = wrap(" ".join(s + "." for s in sents), size, width, bold, max_lines + 1)
+        lines, left = [], len(head.replace(" ", ""))
+        for ln in flow:  # the conclusion stays bold, the sentences after it are regular
+            cut = used = 0
+            while cut < len(ln) and used < left:
+                used += ln[cut] != " "
+                cut += 1
+            left -= used
+            runs = [(ln[:cut], True), (ln[cut:], False)]
+            lines.append([(t, b) for t, b in runs if t.strip()])
+    if len(lines) > max_lines:
+        raise DiagramError(f"거버닝이 {len(lines)}줄입니다({mode} 최대 {max_lines}줄) — 문장을 줄이세요")
+    return lines, round((len(lines) - 1) * size * GOVERNING_PITCH, 2)
+
+
+def set_governing(root: ET.Element, lines: list[list[tuple[str, bool]]], extra: float, flat: bool) -> None:
+    """Write the governing lines into the key-message carrier and grow its slot: the
+    placeholder bounds, the lecture governing box and the business rule move with it.
+    A flat deck has no layout, so the box and the rule themselves change; a structured
+    deck keeps them in the layout (same on every slide) and gets a slide-level cover."""
+    carrier = next(t for t in root.iter(f"{{{SVG_NS}}}text")
+                   if (t.get("id") or "").endswith("key-message-carrier"))
+    size = float(carrier.get("font-size", "22"))
+    for ch in list(carrier):
+        carrier.remove(ch)
+    carrier.text = None
+    for k, runs in enumerate(lines):
+        for j, (text, bold) in enumerate(runs):
+            attrs = {}
+            if j == 0:
+                attrs["x"] = carrier.get("x", "0")
+                if k:
+                    attrs["dy"] = f"{size * GOVERNING_PITCH:.2f}"
+            if bold != (carrier.get("font-weight", "400") in ("700", "bold")):
+                attrs["font-weight"] = "700" if bold else "400"
+            ET.SubElement(carrier, f"{{{SVG_NS}}}tspan", attrs).text = text
+    if not extra:
+        return
+    parents = {ch: p for p in root.iter() for ch in p}
+    holder = parents[carrier]
+    bounds = holder.get("data-pptx-placeholder-bounds")
+    if bounds:
+        x, y, w, h = (float(v) for v in bounds.split())
+        holder.set("data-pptx-placeholder-bounds", f"{x:g} {y:g} {w:g} {h + extra:g}")
+    box = next((el for el in root.iter() if el.get("id") == "governing-box"), None)
+    rule = next((el for el in root.iter() if el.get("id") == "governing-rule"), None)
+    at = list(parents[holder]).index(holder)
+    if flat:
+        if box is not None:
+            box.set("height", f"{float(box.get('height', '0')) + extra:g}")
+        if rule is not None:
+            for key in ("y1", "y2"):
+                rule.set(key, f"{float(rule.get(key, '0')) + extra:g}")
+        return
+    if box is not None:  # the layout keeps the one-line box: a taller copy on the slide covers it
+        tall = ET.Element(box.tag, {k: v for k, v in box.attrib.items() if not k.startswith("data-pptx")})
+        tall.set("id", "governing-box-tall")
+        tall.set("height", f"{float(box.get('height', '0')) + extra:g}")
+        parents[holder].insert(at, tall)
+    if rule is not None:  # the layout rule would cross the second line: cover it and redraw it lower
+        y = float(rule.get("y1", "0"))
+        cover = ET.Element(f"{{{SVG_NS}}}rect", {
+            "id": "governing-rule-cover", "x": rule.get("x1", "0"), "y": f"{y - 1:g}",
+            "width": f"{float(rule.get('x2', '0')) - float(rule.get('x1', '0')):g}", "height": "2",
+            "fill": "#FFFFFF"})
+        moved = ET.Element(rule.tag, {k: v for k, v in rule.attrib.items() if not k.startswith("data-pptx")})
+        moved.set("id", "governing-rule-moved")
+        moved.set("y1", f"{y + extra:g}")
+        moved.set("y2", f"{y + extra:g}")
+        parents[holder].insert(at, moved)
+        parents[holder].insert(at, cover)
+
+
 def build_one(data: dict[str, Any], form: str, family: str, base: Optional[Path], mode: str,
               near: Optional[Path] = None) -> tuple[str, list[str]]:
     if family not in FAMILIES:
@@ -795,11 +1308,18 @@ def build_one(data: dict[str, Any], form: str, family: str, base: Optional[Path]
     if area is None or parent is None:
         # A drawn deck page as base: keep its chrome, redraw only the body between governing and source.
         area, parent, (X, Y, W, H), fam = _page_zone(root, fam, base)
+        gov_lines, gov_extra = [], 0.0
     else:
         X, Y, W, H = prepare_body(root, area, family)
+        # Governing modes: every line after the first pushes the body down by one line pitch.
+        gov_lines, gov_extra = governing_lines(root, data)
+        Y, H = Y + gov_extra, H - gov_extra
     cv = Canvas(fam, "content-diagram")
     fit = Fit()
-    box = _conclusion(cv, data, (X, Y, W, H), fit)
+    # Native tables carry the form name (data-diagram-table): QA S05 counts a table that is part
+    # of a diagram form as a diagram, and the plain "table" form as a bare table.
+    fit.form = form
+    box = (X, Y, W, H)
     FORMS[form][2](cv, data, box, fit)
     fragment = ET.fromstring(f'<svg xmlns="{SVG_NS}">{cv.svg(form)}</svg>')[0]
     idx = list(parent).index(area)
@@ -807,15 +1327,20 @@ def build_one(data: dict[str, Any], form: str, family: str, base: Optional[Path]
     parent.insert(idx, fragment)
     root.set("data-content-diagram", form)
     _fill_placeholder(root, "content-title", data.get("title"))
-    _fill_placeholder(root, "key-message", data.get("governing"))
-    if family in ("innergen_business", "innergen_lecture"):
-        apply_governing_emphasis(root, data.get("governing_emphasis", []))
+    if len(gov_lines) > 1:
+        set_governing(root, gov_lines, gov_extra, mode == "flat")
+    else:
+        gov = data.get("governing")
+        _fill_placeholder(root, "key-message", " ".join(gov) if isinstance(gov, list) else gov)
+        if family in ("innergen_business", "innergen_lecture"):
+            apply_governing_emphasis(root, data.get("governing_emphasis", []))
     _fill_placeholder(root, "source-note", data.get("source", ""))
     _fill_placeholder(root, "footer-section", data.get("section", ""))
     _fill_placeholder(root, "page-number", str(data.get("page", "")))
     if mode == "flat":
         _flatten_structure(root)
     warnings = [f"글자가 잘림: '{c}…'" for c in fit.clipped]
+    warnings += fit.notes
     small = FAMILIES[family]["min_px"]
     for el in root.iter(f"{{{SVG_NS}}}text"):
         try:
@@ -1208,40 +1733,125 @@ def extract(svg: Path) -> dict[str, Any]:
 # CLI
 # ---------------------------------------------------------------------------
 
-EXAMPLES = {
-    "sequence": {"title": "Ⅱ. 추진방안 – 단계별 수행", "governing": "진단부터 이관까지 5단계로 10주 안에 첫해 산정을 마감할 예정입니다",
-                 "source": "출처: 이너젠 수행계획(예시)", "relation": "auto", "conclusion": "2단계 종료 시 범위·공수를 재승인한 뒤 전 대상으로 확산합니다",
-                 "items": [{"label": "경계 진단", "period": "1–2주", "desc": "재무 연결 목록과 GHG 경계 대조, 차이 사유 기록"},
-                           {"label": "데이터 사전", "period": "2–3주", "desc": "Scope·항목·단위·계수·방법 정의"},
-                           {"label": "시범 산정", "period": "4–5주", "desc": "대표 법인 2곳 산정·검토"},
-                           {"label": "전 대상 확산", "period": "6–8주", "desc": "전 법인 취합·대사·예외 승인"},
-                           {"label": "마감·이관", "period": "9–10주", "desc": "승인 집계·방법 설명·재수행 교육"}]},
-    "parallel": {"title": "Ⅰ. 현황 – 공시 대응 과제", "governing": "연결 공시 준비에는 4가지 과제가 동시에 필요합니다", "relation": "auto",
-                 "items": [{"label": "경계 정합", "desc": "재무 연결 범위와 측정 경계 차이 해소"},
-                           {"label": "데이터 체계", "desc": "항목·단위·계수 정의서와 취합 양식"},
-                           {"label": "Scope 3", "desc": "전 카테고리 진단 후 중점 항목 산정"},
-                           {"label": "내부 통제", "desc": "검토·승인 이력과 증빙 역추적"}]},
-    "hierarchy": {"title": "Ⅲ. 과업 구조", "governing": "3대 과업 7개 세부과업으로 수행합니다", "root": "연결 기준 GHG 산정", "relation": "auto",
-                  "items": [{"group": "범위", "label": "경계 대조"}, {"group": "범위", "label": "법인 목록 확정"},
-                            {"group": "산정", "label": "데이터 사전"}, {"group": "산정", "label": "Scope 1·2"}, {"group": "산정", "label": "Scope 3"},
-                            {"group": "운영", "label": "검토·승인"}, {"group": "운영", "label": "재수행 교육"}]},
-    "comparison": {"title": "Ⅱ. 개선 방향 – 현행 대비 목표", "governing": "취합 방식을 법인별 파일에서 표준 양식으로 바꿔 검토 시간을 줄입니다",
-                   "relation": "auto", "columns": ["현행", "목표"],
-                   "items": [{"label": "취합", "a": "법인별 자체 양식 메일 회신", "b": "표준 양식 + 검증 규칙 자동 점검"},
-                             {"label": "계수", "a": "담당자별 다른 출처", "b": "버전 관리된 계수표 한 곳"},
-                             {"label": "승인", "a": "최종 합계만 승인", "b": "법인·항목 단위 승인 이력"}]},
-    "matrix": {"title": "Ⅳ. 개선과제 우선순위", "governing": "효과가 크고 쉬운 3개 과제를 금년에 먼저 추진합니다", "relation": "auto",
-               "axes": {"x": "실행 용이성", "y": "기대 효과"}, "quadrants": ["중기 과제", "우선 추진", "보류", "빠른 개선"],
-               "items": [{"label": "경계 대사표", "x": 4.5, "y": 4.6}, {"label": "계수 관리", "x": 4, "y": 3.5},
-                         {"label": "Scope 3 확대", "x": 2, "y": 4.2}, {"label": "시스템 연계", "x": 1.5, "y": 2.5},
-                         {"label": "승인 이력", "x": 3.8, "y": 4.1}]},
-    "quantity": {"title": "Ⅰ. 배출 현황 – Scope별 규모", "governing": "Scope 2가 전체의 78%로 전력 계약 관리가 감축의 핵심입니다(예시)",
-                 "relation": "auto", "source": "출처: 예시 데이터", "unit": "천tCO2eq",
-                 "items": [{"label": "Scope 2", "value": 78}, {"label": "Scope 3(산정분)", "value": 15}, {"label": "Scope 1", "value": 7}]},
-    "cause": {"title": "Ⅰ. 배경 – 데이터 품질 문제", "governing": "취합 기준 부재가 수치 불일치로 이어져 공시 검증 리스크가 커집니다",
-              "relation": "auto",
-              "items": [{"label": "취합 기준 부재", "desc": "법인마다 다른 단위·기간"}, {"label": "수치 불일치", "desc": "합계와 법인 합이 다름"},
-                        {"label": "검증 리스크", "desc": "보증 의견 한정 가능성"}]},
+EXAMPLES: dict[str, dict[str, Any]] = {
+    "sequence": {
+        "title": "Ⅱ. 추진방안 – 단계별 수행", "section": "Ⅱ. 추진방안", "relation": "auto",
+        "governing": "진단부터 이관까지 5단계로 10주 안에 첫해 산정을 마감할 예정입니다",
+        "source": "출처: GHG Protocol Corporate Standard(WRI·WBCSD, 2004)의 산정 절차를 바탕으로 작성한 예시",
+        "items": [
+            {"label": "경계 진단", "period": "1–2주",
+             "desc": ["연결 재무제표와 배출 보고 경계를 법인 단위로 대조",
+                      "지분율·운영통제 기준 차이를 목록으로 정리해 조직 경계 확정"]},
+            {"label": "데이터 사전", "period": "2–3주", "gate": "범위·공수 재승인",
+             "desc": ["배출원별 활동자료의 단위·주기·담당 부서를 한 장의 사전으로 정의",
+                      "증빙 종류와 보관 위치를 함께 적어 검증 대응 기반 마련"]},
+            {"label": "시범 산정", "period": "4–5주",
+             "desc": ["배출량 상위 3개 법인을 먼저 산정해 계수·산식의 적용 방식 점검",
+                      "산정 결과를 전년 보고값과 비교해 차이 원인 확인"]},
+            {"label": "전 대상 확산", "period": "6–8주",
+             "desc": ["확정한 사전과 산식을 나머지 법인에 동일하게 적용",
+                      "법인별 입력 일정과 검토 담당자를 지정해 취합 지연 방지"]},
+            {"label": "마감·이관", "period": "9–10주",
+             "desc": ["산정 보고서와 계산 파일을 검토·승인 이력과 함께 확정",
+                      "담당자가 다음 해에 직접 수행하도록 절차서와 교육 제공"]},
+        ],
+    },
+    "parallel": {
+        "title": "Ⅰ. 현황 – 공시 대응 과제", "section": "Ⅰ. 현황", "relation": "auto",
+        "governing": "연결 공시 준비에는 경계·데이터·Scope 3·통제 4가지 과제가 동시에 필요합니다",
+        "source": "출처: IFRS S2(ISSB, 2023)·GHG Protocol Corporate Standard(WRI·WBCSD, 2004)를 바탕으로 작성한 예시",
+        "items": [
+            {"label": "경계 정합",
+             "desc": ["연결 재무제표의 종속기업과 배출량 보고 경계를 법인 단위로 대조",
+                      "차이가 나는 법인은 사유와 처리 기준을 문서로 확정",
+                      "지분율·운영통제 가운데 적용한 통합 기준을 공시 주석에 명시"]},
+            {"label": "데이터 체계",
+             "desc": ["배출원별 활동자료의 단위·주기·담당 부서를 하나의 사전으로 통일",
+                      "증빙 보관 위치를 함께 지정해 검증 요청에 바로 대응",
+                      "추정값을 쓴 항목은 추정 방법과 대체 자료의 출처를 기록"]},
+            {"label": "Scope 3",
+             "desc": ["15개 카테고리 가운데 중요 카테고리를 선별해 산정 범위 확정",
+                      "협력사 자료와 2차 자료의 사용 기준을 구분해 적용",
+                      "제외한 카테고리는 제외 사유를 적어 범위 판단의 근거 유지"]},
+            {"label": "내부 통제",
+             "desc": ["입력·검토·승인 단계를 나누고 단계별 책임자를 지정",
+                      "수정 이력을 남겨 공시 수치의 근거를 추적할 수 있게 관리",
+                      "마감 전 전년 대비 증감이 큰 항목을 별도로 검토해 오류 차단"]},
+        ],
+    },
+    "hierarchy": {
+        "title": "Ⅲ. 과업 구조", "section": "Ⅲ. 과업 구조", "relation": "auto",
+        "governing": "범위·산정·운영 3대 과업을 7개 세부과업으로 나누어 수행합니다",
+        "source": "출처: GHG Protocol Corporate Standard(WRI·WBCSD, 2004)의 산정 절차를 바탕으로 작성한 예시",
+        "root": "연결 기준 GHG 산정",
+        "items": [
+            {"group": "범위", "label": "경계 대조", "desc": "연결 재무제표와 배출 보고 경계를 법인 단위로 비교"},
+            {"group": "범위", "label": "법인 목록 확정", "desc": "산정 대상 법인과 제외 사유를 목록으로 확정"},
+            {"group": "산정", "label": "데이터 사전", "desc": "활동자료의 단위·주기·담당 부서를 정의"},
+            {"group": "산정", "label": "Scope 1·2", "desc": "연료·전력 사용량에 배출계수를 적용해 산정"},
+            {"group": "산정", "label": "Scope 3", "desc": "중요 카테고리를 선별해 가치사슬 배출량 산정"},
+            {"group": "운영", "label": "검토·승인", "desc": "입력·검토·승인 단계별 책임자와 이력 관리"},
+            {"group": "운영", "label": "재수행 교육", "desc": "담당자가 다음 해에 직접 수행하도록 절차 교육"},
+        ],
+    },
+    "comparison": {
+        "title": "Ⅱ. 개선 방향 – 현행 대비 목표", "section": "Ⅱ. 개선 방향", "relation": "auto",
+        "governing": "취합·계수·승인 3개 영역의 기준을 통일해 법인 간 수치 불일치를 줄일 예정입니다",
+        "source": "출처: GHG Protocol Corporate Standard(WRI·WBCSD, 2004)의 품질관리 원칙을 바탕으로 작성한 예시",
+        "columns": ["현행", "목표"],
+        "items": [
+            {"label": "취합", "a": "법인별 담당자가 서로 다른 양식의 엑셀을 메일로 제출하여 단위와 집계 기간이 법인마다 섞이고 취합 때마다 다시 환산함",
+             "b": "공통 입력 양식과 데이터 사전으로 단위·집계 기간을 통일하고 분기별 제출 일정과 검토 담당자를 미리 고정"},
+            {"label": "계수", "a": "담당자가 해마다 배출계수를 직접 찾아 입력하여 같은 연료에도 법인마다 출처와 적용 연도가 제각각임",
+             "b": "배출계수 목록을 한 곳에서 관리하고 출처·적용 연도·변경 이력을 함께 기록해 모든 법인이 같은 값을 사용"},
+            {"label": "승인", "a": "최종 수치만 보고되어 누가 언제 무엇을 고쳤는지 확인하기 어렵고 검증 질의에 근거를 다시 찾아야 함",
+             "b": "입력·검토·승인 단계를 나누고 단계별 책임자와 수정 이력을 보존해 공시 수치의 근거를 바로 제시"},
+        ],
+    },
+    "matrix": {
+        "title": "Ⅳ. 개선과제 우선순위", "section": "Ⅳ. 개선과제", "relation": "auto",
+        "governing": "효과가 크고 쉬운 3개 과제를 금년에 먼저 추진합니다",
+        "source": "출처: 예시 데이터(과제 구분은 GHG Protocol Corporate Standard의 산정 절차 기준)",
+        "axes": {"x": "실행 용이성", "y": "기대 효과"},
+        "quadrants": ["중기 과제", "우선 추진", "보류", "빠른 개선"],
+        "items": [
+            {"label": "경계 대사표", "x": 4.5, "y": 4.6, "desc": "법인 목록과 보고 경계를 한 표로 대조"},
+            {"label": "계수 관리", "x": 4, "y": 3.5, "desc": "배출계수의 출처·적용 연도를 한 곳에서 관리"},
+            {"label": "Scope 3 확대", "x": 2, "y": 4.2, "desc": "중요 카테고리부터 산정 범위를 단계적으로 확대"},
+            {"label": "시스템 연계", "x": 1.5, "y": 2.5, "desc": "설비·구매 데이터와 산정 파일을 자동 연결"},
+            {"label": "승인 이력", "x": 3.8, "y": 4.1, "desc": "검토·승인 단계와 수정 이력을 기록"},
+        ],
+    },
+    "quantity": {
+        "title": "Ⅰ. 배출 현황 – Scope별 규모", "section": "Ⅰ. 배출 현황", "relation": "auto",
+        "governing": "Scope 2가 전체의 78%를 차지해 전력 계약 관리가 감축의 핵심입니다",
+        "source": "출처: 예시 데이터(Scope 구분은 GHG Protocol Corporate Standard 기준)",
+        "unit": "천tCO2eq",
+        "items": [
+            {"label": "Scope 2", "value": 78, "desc": ["구매 전력·스팀 사용에 따른 간접 배출", "전력 계약 방식과 재생에너지 조달 비중에 따라 감축 폭 결정"]},
+            {"label": "Scope 3(산정분)", "value": 15, "desc": ["구매 원료·운송 등 가치사슬 배출 가운데 산정한 부분", "미산정 카테고리를 더하면 비중이 커질 수 있어 범위 확대 필요"]},
+            {"label": "Scope 1", "value": 7, "desc": ["보일러·공정 등 사업장 내 연료 연소에 따른 직접 배출", "설비 효율 개선과 연료 전환으로 감축하며 투자 회수 기간 검토"]},
+        ],
+    },
+    "cause": {
+        "title": "Ⅰ. 배경 – 데이터 품질 문제", "section": "Ⅰ. 배경", "relation": "auto",
+        "governing": "취합 기준 부재가 수치 불일치로 이어져 공시 검증 리스크가 커집니다",
+        "source": "출처: GHG Protocol Corporate Standard(WRI·WBCSD, 2004)의 품질관리 원칙을 바탕으로 작성한 예시",
+        "items": [
+            {"label": "취합 기준 부재",
+             "desc": ["법인마다 활동자료의 단위와 집계 기간이 서로 달라 같은 항목도 값이 다르게 입력됨",
+                      "증빙 보관 방식도 달라 원자료 확인에 시간이 걸림",
+                      "담당자가 바뀌면 전년 입력 기준을 다시 확인해야 하여 같은 오류가 반복됨"]},
+            {"label": "수치 불일치",
+             "desc": ["연결 합계와 법인별 합이 맞지 않아 마감 때마다 수작업 조정이 반복됨",
+                      "조정 사유가 남지 않아 다음 해에 같은 차이가 다시 발생",
+                      "법인 간 내부거래와 중복 집계를 제때 가려내지 못해 연결 합계 전체의 신뢰도가 낮아짐"]},
+            {"label": "검증 리스크",
+             "desc": ["제3자 검증에서 근거 자료 보완 요청이 늘어 일정이 지연됨",
+                      "차이를 설명하지 못하면 한정 의견을 받을 가능성 확대",
+                      "공시 이후에 수치를 정정하면 전년 비교와 감축 목표 이행 평가의 기준도 함께 흔들림"]},
+        ],
+    },
 }
 
 
