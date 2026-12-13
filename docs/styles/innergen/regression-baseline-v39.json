@@ -1,0 +1,169 @@
+{
+  "generator": {
+    "innergen_basic": {
+      "pages": 23,
+      "noted": [
+        "comparison/cards",
+        "comparison/table",
+        "quantity/cards",
+        "quantity/table"
+      ]
+    },
+    "innergen_business": {
+      "pages": 23,
+      "noted": [
+        "cause/chain",
+        "comparison/cards",
+        "comparison/table",
+        "hierarchy/layers",
+        "parallel/cards",
+        "quantity/cards",
+        "quantity/table",
+        "sequence/chevron"
+      ]
+    },
+    "innergen_lecture": {
+      "pages": 23,
+      "noted": [
+        "cause/chain",
+        "comparison/cards",
+        "comparison/table",
+        "hierarchy/layers",
+        "matrix/matrix",
+        "matrix/table",
+        "parallel/cards",
+        "quantity/cards",
+        "quantity/table",
+        "sequence/chevron",
+        "sequence/timeline"
+      ]
+    },
+    "innercarry": {
+      "pages": 23,
+      "noted": [
+        "cause/chain",
+        "cause/steps",
+        "cause/table",
+        "comparison/cards",
+        "comparison/table",
+        "comparison/two_column",
+        "hierarchy/layers",
+        "hierarchy/table",
+        "hierarchy/tree",
+        "matrix/bars",
+        "matrix/matrix",
+        "matrix/table",
+        "parallel/cards",
+        "parallel/hub",
+        "parallel/table",
+        "quantity/bars",
+        "quantity/cards",
+        "quantity/kpi",
+        "quantity/table",
+        "sequence/chevron",
+        "sequence/steps",
+        "sequence/table",
+        "sequence/timeline"
+      ]
+    }
+  },
+  "decks": {
+    "projects/20261211_k_taxonomy_detail_edu": {
+      "family": "innergen_basic",
+      "pages": 98,
+      "svg": "584068cb7b29c47a",
+      "errors": {},
+      "warnings": {
+        "B00": 1,
+        "CB05": 21,
+        "G14": 1,
+        "R00": 1,
+        "S01": 1,
+        "S05": 1
+      }
+    },
+    "projects/20261211_nature_detail_edu": {
+      "family": "innergen_basic",
+      "pages": 101,
+      "svg": "da4de76d0fea5329",
+      "errors": {},
+      "warnings": {
+        "B00": 1,
+        "CB05": 18,
+        "R00": 1,
+        "S01": 1,
+        "S05": 1,
+        "W01": 18
+      }
+    },
+    "projects/20261210_cbam_detail_edu": {
+      "family": "innergen_basic",
+      "pages": 94,
+      "svg": "165632d4c356f4fc",
+      "errors": {},
+      "warnings": {
+        "B00": 1,
+        "CB05": 16,
+        "G14": 1,
+        "R00": 1,
+        "S01": 1,
+        "S05": 1,
+        "T01": 7
+      }
+    },
+    "projects/kssb_consol_ghg_program_bb_20261211": {
+      "family": "innergen_final_report",
+      "pages": 34,
+      "svg": "c364596c129c7cd8",
+      "errors": {},
+      "warnings": {
+        "B00": 1,
+        "C05": 1,
+        "C09": 27,
+        "C10": 27,
+        "CB05": 8,
+        "CB06": 42,
+        "R00": 1,
+        "S01": 1
+      }
+    },
+    "projects/20261210_physrisk_lik_exp_vul_bb_v2": {
+      "family": "innergen_final_report",
+      "pages": 28,
+      "svg": "0c6dea6a11583f07",
+      "errors": {},
+      "warnings": {
+        "B00": 1,
+        "C05": 1,
+        "C10": 1,
+        "R00": 1,
+        "S01": 1,
+        "S05": 1,
+        "W01": 61
+      }
+    },
+    "projects/physrisk_brochure_integrated_general_nb_20261210": {
+      "family": "innergen_final_report",
+      "pages": 32,
+      "svg": "844470c46efeeb8a",
+      "errors": {
+        "C05": 27,
+        "CB22": 3
+      },
+      "warnings": {
+        "B00": 1,
+        "C05": 1,
+        "C07": 2,
+        "CB05": 2,
+        "G04": 1,
+        "G15": 1,
+        "R00": 1,
+        "S01": 1,
+        "T01": 4,
+        "T02": 1,
+        "T03": 1,
+        "W01": 3
+      }
+    }
+  }
+}
