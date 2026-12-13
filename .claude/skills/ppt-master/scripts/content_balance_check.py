@@ -56,6 +56,8 @@ Finds recurring spacing defects in authored SVG pages, before PPTX export:
        edges differ by 0.6–6 px. Larger offsets are deliberate; a box larger by
        the same amount above and below (same centre) is an emphasis box. Snap the
        edges to one y; `data-balance-exempt="<reason>"` on a rect opts it out.
+       Since 2026-12-13 also: 3+ boxes of one row with gaps or widths off by
+       0.6–6 px, and outlined boxes of one column with left/right edges off.
   CB15 제목·본문 한 개체 (ERROR, 2026-12-07 user) — a card (≥ 80 px high) whose
        heading line and body lines are one text object, or whose separate heading
        is centred together with the body so it floats down from the card top.
@@ -1024,7 +1026,7 @@ def analyse_text_fill(items: list[Item], cw: float, ch: float, page: str) -> lis
         if mix and not TOC_TABLE_RX.search(page):
             out.append(Finding("CB11", page, (0, 0, 0, 0), 0.0, 0.0,
                                note=f"표 '{tb.get('id') or ''}' 정렬이 {mix} — 열마다 한 정렬: "
-                                    "style.uniform_align을 지우면 내보낼 때 열별로 맞춰집니다(같은 1~2줄 열 가운데, 서술 열 왼쪽)"))
+                                    "style.uniform_align을 지우면 내보낼 때 열별로 맞춰집니다(짧은 값 열·같은 1~2줄 열 가운데, 서술 열 왼쪽)"))
     return out
 
 
@@ -1060,6 +1062,7 @@ def analyse_toc(items: list[Item], cw: float, ch: float, page: str,
 
 
 EDGE_MISS_MIN, EDGE_MISS_MAX = 0.6, 6.0   # CB13: edges this far apart look like a slip, not a design
+GAP_MISS_MAX = 8.0           # 나란한 상자 간격 차이: 상자 하나가 4px 밀리면 좌우 간격은 8px 차이
 EDGE_PEER_OVERLAP = 0.8                  # CB13: same row = shares 80% of the taller box's height
 
 
@@ -1096,6 +1099,69 @@ def analyse_edges(items: list[Item], cw: float, ch: float, page: str) -> list[Fi
                                                   round(max(a.x1, b.x1) - min(a.x0, b.x0), 1), round(d, 1)), 0.0, 0.0,
                                    note=f"나란한 상자의 {name}이 {d:.1f}px 어긋납니다(y{ya:g} vs y{yb:g}, "
                                         f"x{a.x0:g}·x{b.x0:g} 상자) — 같은 줄 상자는 {name}을 맞추세요"))
+    return out + _row_spacing(boxes, page) + _stack_edges(boxes, page)
+
+
+def _row_spacing(boxes: list[Item], page: str) -> list[Finding]:
+    """CB13, width and gap: three or more like boxes in one row (same top and height) whose widths
+    or gaps differ by 0.6–6 px; fills may alternate (2026-12-13; rule 3 of recurring-feedback-v37: same width and gap).
+
+    A box shifted by d px changes the two gaps beside it by 2d, so gaps are judged up to GAP_MISS_MAX.
+    Boxes that cannot be seen (the fill of the panel behind them, no outline) are text areas, not cards."""
+    rows: dict[tuple, list[Item]] = {}
+    for b in boxes:
+        if b.el.get("stroke") in (None, "", "none") and any(
+                o is not b and o.fill == b.fill and o.x0 <= b.x0 + 0.5 and o.x1 >= b.x1 - 0.5
+                and o.y0 <= b.y0 + 0.5 and o.y1 >= b.y1 - 0.5 and o.w * o.h > b.w * b.h for o in boxes):
+            continue
+        rows.setdefault((round(b.y0), round(b.h)), []).append(b)
+    out: list[Finding] = []
+    for row in rows.values():
+        row = list({(round(b.x0, 1), round(b.x1, 1)): b for b in row}.values())   # fill and outline drawn apart
+        row = sorted((b for b in row if not any(                        # plates drawn inside a card
+            o is not b and o.x0 <= b.x0 and b.x1 <= o.x1 and o.w > b.w for o in row)), key=lambda b: b.x0)
+        widths = [b.w for b in row]
+        if len(row) < 3 or max(widths) - min(widths) > EDGE_MISS_MAX:
+            continue
+        gaps = [b.x0 - a.x1 for a, b in zip(row, row[1:])]
+        if min(gaps) < -0.3:                           # overlapping shapes are not a card row
+            continue
+        if max(gaps) - min(gaps) > GAP_MISS_MAX:       # grouped on purpose, not one even row
+            continue
+        for name, vals in (("간격", gaps), ("폭", widths)):
+            d = max(vals) - min(vals)
+            if d > EDGE_MISS_MIN:
+                out.append(Finding("CB13", page, (round(row[0].x0, 1), round(row[0].y0, 1),
+                                                  round(row[-1].x1 - row[0].x0, 1), round(row[0].h, 1)), 0.0, 0.0,
+                                   note=f"나란한 상자 {len(row)}개의 {name}이 {d:.1f}px 다릅니다"
+                                        f"({' · '.join(f'{v:.1f}' for v in vals)}) — {name}을 같게 맞추세요"))
+    return out
+
+
+def _stack_edges(boxes: list[Item], page: str) -> list[Finding]:
+    """CB13, left and right edges: outlined boxes of one fill stacked in a column that miss each other by
+    0.6–6 px. Unoutlined boxes are left out — bar charts and label plates differ by design."""
+    lined = [b for b in boxes if b.el.get("stroke") not in (None, "", "none")]
+    out: list[Finding] = []
+    seen: set[tuple] = set()
+    for i, a in enumerate(lined):
+        for b in lined[i + 1:]:
+            if a.fill != b.fill or (a.y0 < b.y1 and b.y0 < a.y1):
+                continue
+            if min(a.x1, b.x1) - max(a.x0, b.x0) < EDGE_PEER_OVERLAP * max(a.w, b.w):
+                continue
+            left, right = abs(a.x0 - b.x0), abs(a.x1 - b.x1)
+            if abs((a.x0 + a.x1) - (b.x0 + b.x1)) <= 1.0 and left > 0.3:   # centred on one axis
+                continue
+            for name, d, xa, xb in (("왼쪽 선", left, a.x0, b.x0), ("오른쪽 선", right, a.x1, b.x1)):
+                key = (name, round(min(xa, xb), 1), round(max(xa, xb), 1))
+                if not EDGE_MISS_MIN < d <= EDGE_MISS_MAX or key in seen:
+                    continue
+                seen.add(key)
+                out.append(Finding("CB13", page, (round(min(a.x0, b.x0), 1), round(min(a.y0, b.y0), 1), round(d, 1),
+                                                  round(max(a.y1, b.y1) - min(a.y0, b.y0), 1)), 0.0, 0.0,
+                                   note=f"위아래 상자의 {name}이 {d:.1f}px 어긋납니다(x{xa:g} vs x{xb:g}, "
+                                        f"y{a.y0:g}·y{b.y0:g} 상자) — {name}을 맞추세요"))
     return out
 
 

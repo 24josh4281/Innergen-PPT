@@ -3688,7 +3688,7 @@
  "structured_slides": "docs/styles/innergen/structured-slides-v18.json",
  "content_architecture": "docs/styles/innergen/content-architecture-v20.json",
  "revision": 36,
- "revision_note": "2026-11-08 rev.36: 이너젠 오리지널 전 프레임 글꼴을 IBM Plex Sans KR로 변경(맑은 고딕은 대체 글꼴로도 쓰지 않음). 2026-10-30 v35: 이너젠 오리지널 최종 제안서(고객사 A 261030) 실측 프레임 proposal_frame_v35, 거버닝 크기 선택지(governing_size: 크게·표준·작게). 2026-10-14 v22: 글꼴 목록, 밀도 프리셋(compact 기본), 거버닝 1줄, 피드백 선택지, 계열별 템플릿(innergen_lecture·innergen_business·innercarry)",
+ "revision_note": "2026-12-11 rev.37: 확인 화면 결과물 조정에 거버닝 메시지 선택지(governing_mode: 한 문장·두 문장·여러 문장 섞기, 사용 방식별 추천값). 2026-11-08 rev.36: 이너젠 오리지널 전 프레임 글꼴을 IBM Plex Sans KR로 변경(맑은 고딕은 대체 글꼴로도 쓰지 않음). 2026-10-30 v35: 이너젠 오리지널 최종 제안서(고객사 A 261030) 실측 프레임 proposal_frame_v35, 거버닝 크기 선택지(governing_size: 크게·표준·작게). 2026-10-14 v22: 글꼴 목록, 밀도 프리셋(compact 기본), 거버닝 1줄, 피드백 선택지, 계열별 템플릿(innergen_lecture·innergen_business·innercarry)",
  "fonts": {
   "pretendard": {
    "family": "Pretendard",
@@ -3996,6 +3996,29 @@
    "min_pt": 13,
    "max_pt": 20,
    "effect": "typography_pt/px.governing(및 subtitle)에 scale을 곱하고 min/max로 자름. 한 줄 규칙(G04)은 바뀐 크기로 폭을 다시 잰다"
+  },
+  {
+   "id": "governing_mode",
+   "label": "거버닝 메시지",
+   "default": "two",
+   "default_by_mode": {
+    "presentation": "one",
+    "education_lecture": "one",
+    "education_handout": "two",
+    "report_reading": "multi",
+    "proposal": "multi"
+   },
+   "choices": {
+    "one": "한 문장 — 쪽마다 한 문장(대상·판단·근거), 2줄까지. 발표·강의 기본",
+    "two": "두 문장 — 결론 + 근거·함의, 2줄까지(문장마다 한 줄). 읽는 자료",
+    "multi": "여러 문장 섞기 — 두 문장 기본, 도식 쪽만 3~4문장(5줄까지). 최종보고·제안"
+   },
+   "max_sentences": {
+    "one": 1,
+    "two": 2,
+    "multi": 4
+   },
+   "effect": "adjustments.governing_mode·text_rules.governing_mode. Strategist·Executor는 이 방식으로 거버닝을 쓰고(governing-modes-v40.md), QA G12가 덱 방식보다 문장이 많은 쪽을 ERROR로 잡는다(qaqc-v21.json governing.modes.deck). 값이 없으면 3종 모두 허용"
   }
  ],
  "template_families_v22": {

@@ -540,6 +540,13 @@ _ANCHOR_RECOMMEND_KEYS = (
     'design_standard_version',
     'structure_goal',
     'structure_standard_version',
+    # INNerGEN result adjustments (design-standard-v17 feedback_options), incl. governing_mode.
+    'density',
+    'content_detail',
+    'font_family',
+    'governing_lines',
+    'governing_size',
+    'governing_mode',
 )
 _ANCHOR_VALUE_KEYS = ('audience', 'content_divergence')
 _DESIGN_RECOMMEND_KEYS = ('icons', 'formula_policy')

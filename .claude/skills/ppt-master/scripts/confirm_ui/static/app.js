@@ -858,6 +858,7 @@
     function section(num, titleKey, noteText) {
         _secCounter += 1;
         var sec = el("div", "section");
+        sec.dataset.sec = String(titleKey || "");
         var head = el("div", "section-head");
         head.appendChild(el("span", "section-num", String(_secCounter)));
         head.appendChild(el("span", "section-title", t(titleKey)));
@@ -1288,6 +1289,12 @@
         if (data.business_types && !data.business_types[STATE.innergen_business_type]) STATE.innergen_business_type = "cdp_disclosure";
         if (!data.media_modes[STATE.media_mode]) STATE.media_mode = "diagram";
         if (!data.layouts[STATE.layout_choice]) STATE.layout_choice = "evidence";
+        // Result adjustments (글자 크기·글꼴·거버닝 메시지 …): a Strategist recommendation or an
+        // earlier stage's choice wins over the catalog default when it is a known value.
+        (data.feedback_options || []).forEach(function (opt) {
+            var v = recId(opt.id) || (REC && typeof REC[opt.id] === "string" ? REC[opt.id] : null), known = opt.id === "font_family" ? (v === "family_default" || (data.fonts || {})[v]) : (opt.choices || {})[v];
+            if (v && known) STATE[opt.id] = v;
+        });
         if (templateFieldState().mode !== "locked" && !REC._already_confirmed && (STAGE === 1 || STAGE === "all")) {
             window.InnergenStudio.apply(data, STATE, "style_family", family);
             window.InnergenStudio.apply(data, STATE, "media_mode", STATE.media_mode);
@@ -1300,6 +1307,10 @@
             "layout_choice", "media_mode", "design_standard_version", "structure_goal", "structure_standard_version"].forEach(function (key) {
             payload[key] = STATE[key];
         });
+        // Result adjustments chosen on the Stage-1 studio, so a later stage or a refresh keeps them.
+        ["density", "content_detail", "font_family", "governing_lines", "governing_size", "governing_mode"].forEach(function (key) {
+            if (STATE[key] != null) payload[key] = STATE[key];
+        });
         // The quick chooser already applied these visible defaults. Preserve the
         // snapshot across stage changes and browser refreshes, including overrides.
         ["color", "typography", "image_usage", "image_notes"].forEach(function (key) {
@@ -1311,9 +1322,27 @@
     function renderInnergenStudio(host, stage) {
         if (!STATE.style_family || !CAT.style_standard || !window.InnergenStudio || (stage !== 1 && stage !== "all")) return;
         var details = document.createElement("details"); details.className = "ig-advanced";
-        var summary = document.createElement("summary"); summary.textContent = "세부 설정 · 전체 선택지와 현재 값 확인";
+        var summary = document.createElement("summary"); summary.textContent = "세부 설정 · 쪽수, 청중 등";
         details.appendChild(summary);
         while (host.firstChild) details.appendChild(host.firstChild);
+        // 2026-12-11: the design family sets canvas, visual style, colour, type and image use, so those
+        // cards fold into their own group; page count and audience stay in the main detail list.
+        var autoKeys = ["sec_canvas", "sec_style", "sec_color", "sec_type", "sec_images"];
+        if (STATE.template === "innergen") autoKeys.push("sec_template");
+        var autoSecs = Array.prototype.filter.call(details.querySelectorAll(".section"), function (n) { return autoKeys.indexOf(n.dataset.sec) >= 0; });
+        if (autoSecs.length) {
+            var auto = document.createElement("details"); auto.className = "ig-advanced ig-auto-fields";
+            auto.open = !!STATE.studio_auto_open;
+            auto.addEventListener("toggle", function () { STATE.studio_auto_open = auto.open; });
+            var autoSummary = document.createElement("summary");
+            autoSummary.textContent = "디자인이 자동으로 정하는 항목 · 화면 크기, 스타일, 색, 글꼴, 이미지 사용 (" + autoSecs.length + "개)";
+            auto.appendChild(autoSummary);
+            var autoNote = document.createElement("p"); autoNote.className = "ig-caption";
+            autoNote.textContent = "여기서 바꿔도 위에서 디자인이나 자료 종류를 다시 고르면 그 값으로 돌아갑니다.";
+            auto.appendChild(autoNote);
+            autoSecs.forEach(function (n) { auto.appendChild(n); });
+            details.appendChild(auto);
+        }
         window.InnergenStudio.mount(host, { data: CAT.style_standard, state: STATE,
             locked: templateFieldState().mode === "locked",
             onChange: function (field, value) {
@@ -3133,6 +3162,8 @@
         var btn = document.getElementById("btn-confirm");
         stopAutoConfirm(false);
         var payload = JSON.parse(JSON.stringify(STATE));
+        // studio_* keys only remember what is open or picked on this page; they are not part of the result.
+        Object.keys(payload).forEach(function (key) { if (key.indexOf("studio_") === 0) delete payload[key]; });
         normalizeTypographyForSubmit(payload);
         payload.stage = "final";
         payload.confirm_trigger = trigger === "auto_timeout" ? "auto_timeout" : "button";

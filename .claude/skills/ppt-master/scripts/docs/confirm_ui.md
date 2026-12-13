@@ -482,8 +482,23 @@ shows it without silently staging another template. `_build_catalogs()` loads
 size labels and materialization share the same values. General projects keep the
 existing interface. Installed templates lock profile/canvas switching.
 
-The first view offers three families, business type, report type, delivery mode,
-and three recommended structures. All eight structures remain available. The
+Since 2026-12-11 the first view asks two things instead of three: business type
+and "어떤 자료인가", one select whose value `report|mode` sets
+`innergen_report_type` and `style_delivery_mode` together (`studio_purpose` in
+`InnergenStudio.apply`; an unlisted pair shows as "직접 조합"). The result block
+shows governing sentence count (`governing_mode`: one / two / multi, first),
+size (`density`), content detail and font, each with a one-line effect note;
+`governing_lines` is no longer asked and `governing_size`, the two original
+selects and `structure_goal` sit under "더 세밀하게 고르기". A structure the
+user clicked is kept when other answers change (`studio_layout_user`) until
+"추천 구조로 되돌리기". Cards the family overwrites (canvas, style, colour,
+type, image use, and the legacy INNerGEN template card) fold into their own
+group inside the details. Payload keys are unchanged; `studio_*` keys are
+stripped from the final result. `governing_max_lines` in the profile follows
+the governing mode (2 / 2 / 5), and `content_detail: specific` turns on the
+deck-level G07 warning in `innergen_qaqc.py`.
+
+The first view offers three families and three recommended structures. All eight structures remain available. The
 existing fields remain in expandable details and are still included in the same
 confirmation bundle. No gate is removed. A profile or delivery-mode click
 explicitly resets that profile's canvas, font roles and colors; other choices do
@@ -498,6 +513,13 @@ stage, including reopening stage 1. Explicit detailed overrides win; empty or
 non-positive font sizes are rejected. Generic projects retain their prior flow.
 The `media_mode` maps to existing `image_usage` IDs `none`, `web`, or `ai`;
 searching and inserting still belong to the selected owner's acquisition stage.
+The "결과물 조정" choices (`density`, `content_detail`, `font_family`,
+`governing_lines`, `governing_size`, `governing_mode`) are saved in `result.json`
+and restored on every stage and after a reload. `governing_mode` (`one` 한
+문장 · `two` 두 문장 · `multi` 여러 문장 섞기) is preselected from
+`default_by_mode` in `design-standard-v17.json` (presentation·education_lecture →
+`one`, education_handout → `two`, report_reading·proposal → `multi`) until the
+user picks one; a user pick survives later delivery-mode changes.
 Web assets require origin, license/permission status and captions. Missing assets
 remain Needs-Manual. A preview never claims to have acquired an image.
 

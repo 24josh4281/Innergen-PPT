@@ -400,7 +400,7 @@ def check_slide(root, sw: float, sh: float, page: int) -> list[dict]:
         if mixed and not is_toc:
             out.append({"code": "CB11", "page": page, "fill": None,
                         "msg": f"표 '{name}' {', '.join(map(str, mixed))}열 안에서 정렬이 섞임 — 열마다 한 정렬"
-                               "(같은 1~2줄 열은 가운데, 서술 열은 왼쪽; --fix·내보내기가 맞춤)"})
+                               "(짧은 값 열·같은 1~2줄 열은 가운데, 서술 열은 왼쪽; --fix·내보내기가 맞춤)"})
     if small:
         out.append({"code": "CB10", "page": page, "fill": None,
                     "msg": f"여러 줄 상자·칸 글 {small}곳이 {floor:g}pt 미만 — 본문은 {floor:g}pt 이상, 칸이 남으면 {cb.BODY_STEP_PT * scale:g}pt"})
@@ -1200,6 +1200,7 @@ def center_equations(root) -> list[str]:
 EQ_COL_NARROW = 0.6      # a column narrower than 0.6 × the widest (번호·구분·항목명) keeps its width
 EQ_TOL_PT = 1.0          # rows/columns within 1 pt count as equal
 CTR_MAX_LINES = 2        # a column whose body cells all hold the same 1–2 lines is centred
+SHORT_CELL_CHARS = 12    # a column of one-paragraph values this short is centred even when some wrap (2026-12-13 user)
 
 
 def _frame_name(gf) -> str:
@@ -1235,9 +1236,11 @@ def _cell_lines(tc, w: float) -> int:
 
 def column_aligns(tbl) -> dict[int, str]:
     """Body alignment per grid column: centred when every non-empty body cell of the column holds the
-    same number of lines, at most CTR_MAX_LINES; left when it holds descriptions (more lines, or a mix)."""
+    same number of lines, at most CTR_MAX_LINES, or holds one short value (SHORT_CELL_CHARS), however
+    many lines it wraps to; left when it holds descriptions (more lines, or a mix)."""
     cols = [int(c.get("w")) / PT for c in tbl.findall("a:tblGrid/a:gridCol", NS)]
     counts: dict[int, list[int]] = {}
+    wordy: set[int] = set()
     for tr in tbl.findall("a:tr", NS)[_head_rows(tbl):]:
         ci = 0
         for tc in tr.findall("a:tc", NS):
@@ -1248,7 +1251,12 @@ def column_aligns(tbl) -> dict[int, str]:
             n = _cell_lines(tc, cols[j])
             if n:
                 counts.setdefault(j, []).append(n)
-    return {j: ("ctr" if max(ns) <= CTR_MAX_LINES and len(set(ns)) == 1 else "l") for j, ns in counts.items()}
+                paras = _cell_paras(tc)
+                text = "".join(t.text or "" for p in paras for t in p.iter("{%s}t" % NS["a"])).strip()
+                if len(paras) > 1 or len(text) > SHORT_CELL_CHARS:
+                    wordy.add(j)
+    return {j: ("ctr" if j not in wordy or (max(ns) <= CTR_MAX_LINES and len(set(ns)) == 1) else "l")
+            for j, ns in counts.items()}
 
 
 def _cell_paras(tc):
@@ -1649,7 +1657,7 @@ def table_layout_check(root, page: int) -> list[dict]:
                 t2 = probe.find(".//a:tbl", NS)
         k = align_table(copy.deepcopy(tbl))
         if k:
-            issues.append(f"본문 {k}문단 정렬이 규칙과 다름(같은 1~2줄 열은 가운데, 서술 열은 왼쪽)")
+            issues.append(f"본문 {k}문단 정렬이 규칙과 다름(짧은 값 열·같은 1~2줄 열은 가운데, 서술 열은 왼쪽)")
         if issues:
             out.append({"code": "CB21", "page": page, "fill": None,
                         "msg": f"{_frame_name(gf)}: " + " · ".join(issues) + " — 내보내기가 맞춥니다(pptx_fill_check.fit_pptx)"})

@@ -1127,7 +1127,9 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
             weak.append(p.index)
             # 주입 시험(2026-12-11): '실행 방법' 같은 주제 라벨 한 장은 덱 비율(30%)에 묻혀 WARN으로만 지나갔다.
             # 숫자 없이 명사로 끝나는 짧은 거버닝은 장표 하나만으로 ERROR(의도한 문장은 data-governing-exempt).
-            if simple.get("enabled", True) and reg == "noun" and \
+            # '노출도 개요'는 개조식 어미 '요'로 읽혀 빠져나갔다(주입 시험 2026-12-13) → label_endings.
+            label = reg == "noun" or text.rstrip(" .").endswith(tuple(simple.get("label_endings", [])))
+            if simple.get("enabled", True) and label and \
                     not re.search(gr["number_pattern"], text) and not g["el"].get("data-governing-exempt"):
                 rep.add(simple.get("label_level", "ERROR"), "G09", p.index,
                         f"거버닝이 주제 라벨입니다('{text[:20]}', {cnt}자) — '대상 + 판단 + 근거' 문장으로")

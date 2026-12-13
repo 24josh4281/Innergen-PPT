@@ -81,6 +81,8 @@ def validate_selection(payload, data=None):
         errors.append(f'Unknown content_detail: {payload.get("content_detail")}')
     if payload.get('governing_size') not in (None, 'large', 'standard', 'small'):
         errors.append(f'Unknown governing_size: {payload.get("governing_size")}')
+    if payload.get('governing_mode') not in (None, 'one', 'two', 'multi'):
+        errors.append(f'Unknown governing_mode: {payload.get("governing_mode")} (have: one, two, multi)')
     ty = payload.get('typography') or {}
     if isinstance(ty, dict):
         sizes = ty.get('sizes') or {}
@@ -105,7 +107,7 @@ def validate_selection(payload, data=None):
 def source_digest(payload):
     keys = ('style_family','style_delivery_mode','innergen_business_type','innergen_report_type',
             'layout_choice','media_mode','canvas','typography','color','image_usage','image_notes',
-            'structure_goal','structure_standard_version','density','font_family','content_detail','governing_lines','governing_size')
+            'structure_goal','structure_standard_version','density','font_family','content_detail','governing_lines','governing_size','governing_mode')
     values = {k:payload[k] for k in keys if k in payload}
     return hashlib.sha256(json.dumps(values,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
@@ -159,9 +161,15 @@ def resolve(payload, data=None):
     result['adjustments'] = {
         'density': density, 'font_family': font_key, 'content_detail': payload.get('content_detail') or 'specific',
         'governing_size': gsize,
-        'governing_max_lines': int(payload.get('governing_lines') or data['text'].get('governing_max_lines', 1)),
+        # 2026-12-11 governing mode: one / two / multi; None keeps all three allowed (older confirmations).
+        'governing_mode': payload.get('governing_mode'),
+        # 2026-12-11: the line limit follows the governing mode (qaqc-v21 governing.modes.*.max_lines);
+        # the old single-choice governing_lines answer only applies when no mode was picked.
+        'governing_max_lines': {'one': 2, 'two': 2, 'multi': 5}.get(payload.get('governing_mode')) or
+                               int(payload.get('governing_lines') or data['text'].get('governing_max_lines', 1)),
         'note': 'feedback_options in the standard; density replaces mode sizes, font replaces profile.font, content_detail steers Strategist body density and QA strictness.'}
-    result['text_rules'] = dict(result['text_rules'], governing_max_lines=result['adjustments']['governing_max_lines'])
+    result['text_rules'] = dict(result['text_rules'], governing_max_lines=result['adjustments']['governing_max_lines'],
+                                governing_mode=result['adjustments']['governing_mode'])
     result['text_colors'] = dict(profile['text_colors'])
     result['colors'] = dict(profile['colors'])
     mapping = {'background':'background','secondary_bg':'panel','primary':'primary',
@@ -260,7 +268,12 @@ def main(argv=None):
     md = '# 선택된 디자인 수치 기준\n\n' + data['profiles'][payload['style_family']]['label'] + '\n\n'
     md += '| 역할 | PPT pt | SVG px |\n|---|---:|---:|\n'
     md += '\n'.join(f'| {k} | {v:.3f} | {profile["typography_px"][k]:.3f} |' for k,v in profile['typography_pt'].items())
-    md += '\n\n글꼴: '+profile['font']+'\n\n'+profile['geometry_status']+'\n\n'
+    md += '\n\n글꼴: '+profile['font']+'\n\n'
+    gmode = profile['adjustments'].get('governing_mode')
+    if gmode:
+        gopt = next((o for o in data.get('feedback_options') or [] if o.get('id') == 'governing_mode'), {})
+        md += '거버닝 메시지: '+gopt.get('choices', {}).get(gmode, gmode)+' (`governing_mode: '+gmode+'`)\n\n'
+    md += profile['geometry_status']+'\n\n'
     md += '아래 항목을 프로젝트 잠금에 기록하고 JSON의 색·여백·영역을 프로젝트 명세에 옮긴다.\n\n'
     md += '```\n## style_standard\n- version: 17\n- family: '+profile['family']+'\n- delivery_mode: '+profile['delivery_mode']+'\n- profile_file: design_profile_v17.json\n```\n'
     (args.project/'design_profile_v17.md').write_text(md,encoding='utf-8')

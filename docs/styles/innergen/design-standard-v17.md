@@ -263,7 +263,7 @@ CDP는 요구사항·근거 매핑, 규제는 적용 대상·기한·책임, 인
 
 ### 피드백 선택지 (`feedback_options`)
 
-Confirm UI(`innergen_studio.js`)의 **결과물 조정** 묶음에서 고르고 `confirm_ui/result.json`에 `density`, `content_detail`, `font_family`, `governing_lines`로 저장된다. `style_standard.py`가 `design_profile_v17.json`의 `typography_pt/px`, `font`, `adjustments`에 반영한다.
+Confirm UI(`innergen_studio.js`)의 **결과물 조정** 묶음에서 고르고 `confirm_ui/result.json`에 `density`, `content_detail`, `font_family`, `governing_lines`, `governing_size`, `governing_mode`로 저장된다(단계 저장·새로고침에도 유지). `style_standard.py`가 `design_profile_v17.json`의 `typography_pt/px`, `font`, `adjustments`에 반영한다.
 
 | 선택지 | 값 | 효과 |
 |---|---|---|
@@ -272,6 +272,7 @@ Confirm UI(`innergen_studio.js`)의 **결과물 조정** 묶음에서 고르고 
 | 글꼴 `font_family` | `family_default`(기본) / `fonts` 키 | `profile.font` 교체. 설치 확인 필수 |
 | 거버닝 줄 수 `governing_lines` | `1` 고정 | 템플릿·QA 모두 한 줄 |
 | 거버닝 크기 `governing_size` (v35) | `standard` | 크게 ×1.15(최대 20pt) · 표준 · 작게 ×0.8(최소 13pt). 한 줄 폭 검사(G04)는 바뀐 크기로 다시 잰다 |
+| 거버닝 메시지 `governing_mode` (rev.37) | 사용 방식별(`default_by_mode`): 발표·강의 `one`, 교육·배포 `two`, 보고·읽기·제안 `multi` | 한 문장 · 두 문장 · 여러 문장 섞기. `adjustments.governing_mode`·`text_rules.governing_mode`로 남고 QA G12가 최대 문장 수를 검사한다. 규칙: [governing-modes-v40.md](governing-modes-v40.md) §2 |
 
 결과물을 본 뒤 "글자를 더 줄여줘 / 내용을 구체적으로 / 글꼴을 나눔스퀘어 네오로" 같은 피드백은 이 값만 바꾸고 Executor를 다시 실행한다. 좌표·색·템플릿은 바뀌지 않는다.
 

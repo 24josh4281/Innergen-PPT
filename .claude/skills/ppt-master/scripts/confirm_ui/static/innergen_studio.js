@@ -65,7 +65,22 @@
             body_size: px.body, body_size_unit: "px",
             sizes: Object.assign({}, px, { subtitle: px.governing, annotation: px.note }) };
     }
+    // Governing-message mode recommended for a delivery mode (2026-12-11, governing-modes-v40 §2).
+    function governingModeDefault(data, delivery) {
+        var opt = (data.feedback_options || []).filter(function (o) { return o.id === "governing_mode"; })[0];
+        if (!opt) return null;
+        return (opt.default_by_mode || {})[delivery] || opt.default;
+    }
     function apply(data, state, field, value) {
+        var priorGoverning = governingModeDefault(data, state.style_delivery_mode);
+        // "어떤 자료인가" (2026-12-11): one answer sets report type and delivery mode together.
+        if (field === "studio_purpose") {
+            var pair = String(value).split("|");
+            if (pair.length !== 2 || !data.report_types[pair[0]] || !data.modes[pair[1]]) return;
+            state.innergen_report_type = pair[0]; field = "style_delivery_mode"; value = pair[1];
+        }
+        // A structure the user clicked stays until they ask for the recommendation again.
+        if (field === "layout_choice") state.studio_layout_user = true;
         state[field] = value;
         var p = data.profiles[state.style_family], m = data.modes[state.style_delivery_mode];
         if (!p || !m) return;
@@ -85,16 +100,41 @@
             if (!state.font_family) state.font_family = "family_default";
             if (!state.governing_size) state.governing_size = "standard";
             state.governing_lines = "1";
+            // Follow the delivery mode's recommendation unless the user picked another mode.
+            var nextGoverning = governingModeDefault(data, state.style_delivery_mode);
+            if (nextGoverning && (!state.governing_mode || state.governing_mode === priorGoverning)) state.governing_mode = nextGoverning;
             applyTypography(data, state, p, m);
         }
         if (field === "density" || field === "font_family" || field === "governing_size") applyTypography(data, state, p, m);
         if (field === "media_mode") state.image_usage = data.media_modes[value].image_usage.slice();
-        if (!state.layout_choice || field === "structure_goal" || field === "innergen_report_type" ||
-                field === "innergen_business_type" || field === "style_delivery_mode") {
+        var layoutInputs = field === "structure_goal" || field === "innergen_report_type" ||
+                field === "innergen_business_type" || field === "style_delivery_mode";
+        if (!state.layout_choice || !data.layouts[state.layout_choice] || (layoutInputs && !state.studio_layout_user) ||
+                (field === "studio_layout_user" && !value)) {
             state.layout_choice = recommended(data, state)[0];
         }
     }
-    function select(root, label, entries, value, change, disabled) {
+    // One answer for "what kind of deck": report type | delivery mode (2026-12-11).
+    var PURPOSES = [
+        ["proposal|proposal", "제안서"],
+        ["kickoff|report_reading", "착수보고 · 읽는 자료"],
+        ["interim|report_reading", "중간보고 · 읽는 자료"],
+        ["final|report_reading", "최종보고 · 읽는 자료"],
+        ["final|presentation", "최종보고 · 발표"],
+        ["briefing|presentation", "경영진 브리핑 · 발표"],
+        ["education|education_lecture", "교육 · 강의(화면에 띄움)"],
+        ["education|education_handout", "교육 · 배포(읽는 자료)"]
+    ];
+    var HINTS = {
+        business: "사업별로 빠뜨리면 안 되는 항목과 추천 구조가 바뀝니다.",
+        purpose: "보고 성격과 사용 방식을 한 번에 정합니다. 글자 크기 기준, 추천 구조, 거버닝 추천값이 따라 바뀝니다.",
+        governing_mode: "덱 전체의 거버닝 문장 수입니다. 점검(G12)이 이 방식대로 썼는지 확인합니다.",
+        density: "본문과 거버닝 글자 크기가 함께 바뀝니다.",
+        content_detail: "구체형은 수치 없는 거버닝이 많으면 점검에서 경고합니다(G07).",
+        font_family: "설치된 글꼴만 고를 수 있습니다.",
+        media_mode: "도식·사진·아이콘을 어디까지 쓸지 정합니다. 이미지 사용 세부값은 여기에 맞춰집니다."
+    };
+    function select(root, label, entries, value, change, disabled, hint) {
         var wrap = node("label", "ig-field"), input = node("select");
         wrap.appendChild(node("span", "", label)); input.setAttribute("aria-label", label);
         Object.keys(entries).forEach(function (id) {
@@ -103,7 +143,9 @@
         });
         input.value = value; input.disabled = !!disabled;
         input.addEventListener("change", function () { change(input.value); });
-        wrap.appendChild(input); root.appendChild(wrap);
+        wrap.appendChild(input);
+        if (hint) wrap.appendChild(node("small", "ig-hint", hint));
+        root.appendChild(wrap);
     }
     function table(headers, rows) {
         var wrap = node("div", "ig-table-wrap"), t = node("table", "ig-rich-table");
@@ -306,27 +348,43 @@
         }); root.appendChild(choices);
         if (options.locked) root.appendChild(node("p", "ig-caption", "설치된 템플릿의 화면·글꼴은 유지합니다. 변경은 상세 설정에서 확인하세요."));
         var fields = node("div", "ig-fields");
-        select(fields, "사업 성격", data.business_types, state.innergen_business_type, function (v) { onChange("innergen_business_type", v); });
-        select(fields, "보고 성격", data.report_types, state.innergen_report_type, function (v) { onChange("innergen_report_type", v); });
-        select(fields, "사용 방식", data.modes, state.style_delivery_mode, function (v) { onChange("style_delivery_mode", v); }, options.locked);
+        select(fields, "사업 성격", data.business_types, state.innergen_business_type, function (v) { onChange("innergen_business_type", v); }, false, HINTS.business);
+        var purposeNow = state.innergen_report_type + "|" + state.style_delivery_mode, purposes = {};
+        PURPOSES.forEach(function (row) {
+            var pair = row[0].split("|");
+            if (!data.report_types[pair[0]] || !data.modes[pair[1]]) return;
+            if (options.locked && pair[1] !== state.style_delivery_mode) return;
+            purposes[row[0]] = { label: row[1] };
+        });
+        if (!purposes[purposeNow]) {
+            var rt = data.report_types[state.innergen_report_type] || {}, dm = data.modes[state.style_delivery_mode] || {};
+            purposes[purposeNow] = { label: "직접 조합 · " + (rt.label || rt.label_ko || state.innergen_report_type) + " / " + (dm.label || dm.label_ko || state.style_delivery_mode) };
+        }
+        select(fields, "어떤 자료인가", purposes, purposeNow, function (v) { onChange("studio_purpose", v); }, false, HINTS.purpose);
         root.appendChild(fields);
         if (data.feedback_options) {
             var adjust = node("section", "ig-adjust"); adjust.setAttribute("aria-label", "결과물 조정 선택");
-            adjust.appendChild(node("h3", "", "결과물 조정 (피드백 선택지)"));
+            adjust.appendChild(node("h3", "", "결과물 조정"));
             var adjustFields = node("div", "ig-fields");
-            data.feedback_options.forEach(function (opt) {
+            // Governing sentence count first; line count is no longer asked, governing size sits in the fine-tune block.
+            var shown = data.feedback_options.filter(function (o) { return o.id !== "governing_lines" && o.id !== "governing_size"; });
+            shown.sort(function (a, b) { return (a.id === "governing_mode" ? 0 : 1) - (b.id === "governing_mode" ? 0 : 1); });
+            shown.forEach(function (opt) {
                 var entries = {};
                 if (opt.id === "font_family") {
                     entries.family_default = { label: opt.choices.family_default };
                     Object.keys(data.fonts || {}).forEach(function (id) { entries[id] = { label: data.fonts[id].label + " (" + data.fonts[id].family + ")" }; });
                 } else {
-                    Object.keys(opt.choices).forEach(function (id) { entries[id] = { label: opt.choices[id] }; });
+                    // The server sends keys sorted; show the governing choices as one → two → multi.
+                    var order = opt.id === "governing_mode" ? ["one", "two", "multi"].filter(function (id) { return opt.choices[id]; }) : Object.keys(opt.choices);
+                    order.forEach(function (id) { entries[id] = { label: opt.choices[id] }; });
                 }
-                var current = state[opt.id] || opt.default;
-                select(adjustFields, opt.label, entries, current, function (v) { onChange(opt.id, v); }, opt.id === "governing_lines");
+                var current = state[opt.id] || (opt.id === "governing_mode" ? governingModeDefault(data, state.style_delivery_mode) : opt.default);
+                select(adjustFields, opt.id === "governing_mode" ? "거버닝 메시지 문장 수" : opt.label, entries, current,
+                    function (v) { onChange(opt.id, v); }, false, HINTS[opt.id]);
             });
             adjust.appendChild(adjustFields);
-            adjust.appendChild(node("p", "ig-caption", "컴팩트: 본문 12pt 내외, 거버닝 최대 18pt 한 줄. 거버닝 크기: 크게 ×1.15(최대 20pt)·작게 ×0.8(최소 13pt). 구체형: 수치·근거·사례를 명시. 글꼴은 설치된 가족만 선택(install_fonts.py)."));
+            adjust.appendChild(node("p", "ig-caption", "거버닝 메시지 문장 수: 한 문장(두 줄까지) · 두 문장(두 줄까지) · 여러 문장(도식 쪽만 3~4문장, 다섯 줄까지). 자료 종류를 바꾸면 추천값으로 따라가고, 직접 고른 값은 그대로 둡니다."));
             root.appendChild(adjust);
         }
         var catalog = data.consulting_structure;
@@ -355,8 +413,17 @@
             var otherGoal = node("details", "ig-other-goal");
             otherGoal.open = !!state.studio_goal_open;
             otherGoal.addEventListener("toggle", function () { state.studio_goal_open = otherGoal.open; });
-            otherGoal.appendChild(node("summary", "", "다른 질문으로 추천받기 · 현재: " + catalog.goals[effectiveGoal(state)].label));
-            select(otherGoal, "이번 장표의 질문", catalog.goals, state.structure_goal || "auto", function (v) { onChange("structure_goal", v); });
+            otherGoal.appendChild(node("summary", "", "더 세밀하게 고르기 · 보고 성격, 사용 방식, 장표의 질문, 거버닝 크기"));
+            select(otherGoal, "보고 성격", data.report_types, state.innergen_report_type, function (v) { onChange("innergen_report_type", v); });
+            select(otherGoal, "사용 방식", data.modes, state.style_delivery_mode, function (v) { onChange("style_delivery_mode", v); }, options.locked);
+            select(otherGoal, "이번 장표의 질문", catalog.goals, state.structure_goal || "auto", function (v) { onChange("structure_goal", v); },
+                false, "추천 구조를 고르는 기준입니다. 현재: " + catalog.goals[effectiveGoal(state)].label);
+            var gsizeOpt = (data.feedback_options || []).filter(function (o) { return o.id === "governing_size"; })[0];
+            if (gsizeOpt) {
+                var gsizes = {}; Object.keys(gsizeOpt.choices).forEach(function (id) { gsizes[id] = { label: gsizeOpt.choices[id] }; });
+                select(otherGoal, gsizeOpt.label, gsizes, state.governing_size || gsizeOpt.default, function (v) { onChange("governing_size", v); },
+                    false, "글자 크기와 따로 거버닝만 키우거나 줄일 때 씁니다.");
+            }
             root.appendChild(otherGoal);
         }
         var recs = recommended(data, state), available = state.studio_show_all ? Object.keys(data.layouts) : recs;
@@ -369,6 +436,13 @@
                 var q = search.value.trim().toLowerCase(); state.studio_query = search.value;
                 root.querySelectorAll(".ig-structure").forEach(function (card) { card.hidden = card.textContent.toLowerCase().indexOf(q) < 0; });
             }); root.appendChild(search);
+        }
+        if (state.studio_layout_user && recs.indexOf(state.layout_choice) !== 0) {
+            var kept = node("p", "ig-caption ig-layout-kept", "직접 고른 구조(" + data.layouts[state.layout_choice].label + ")를 유지합니다. 다른 문항을 바꿔도 바뀌지 않습니다. ");
+            var back = node("button", "ig-layout-reset", "추천 구조로 되돌리기"); back.type = "button";
+            back.setAttribute("aria-label", "추천 구조로 되돌리기");
+            back.addEventListener("click", function () { onChange("studio_layout_user", false); });
+            kept.appendChild(back); root.appendChild(kept);
         }
         var layoutrow = node("div", "ig-structure-choices");
         available.forEach(function (id) {
@@ -418,7 +492,7 @@
         var typ = state.typography || {}, sizes = typ.sizes || {};
         function pt(value, fallback) { return value == null ? fallback : Math.round(Number(value) * .75 * 100) / 100; }
         root.appendChild(node("p", "ig-metrics", (typ.body && typ.body.cjk || p.font) + " · 제목 " + pt(sizes.title, m.pt.title) + "pt · 핵심 문장 " + pt(sizes.governing, m.pt.governing) + "pt · 본문 " + pt(typ.body_size, m.pt.body) + "pt · 표 " + pt(sizes.table, m.pt.table) + "pt · 열 간격 12pt"));
-        select(root, "도식·그림 사용", data.media_modes, state.media_mode, function (v) { onChange("media_mode", v); });
+        select(root, "도식·그림 사용", data.media_modes, state.media_mode, function (v) { onChange("media_mode", v); }, false, HINTS.media_mode);
         if (catalog && catalog.experience) {
             var mediaPlan = catalog.experience.media_plans[state.media_mode];
             var media = node("section", "ig-media-plan"); media.dataset.mediaMode = state.media_mode;
