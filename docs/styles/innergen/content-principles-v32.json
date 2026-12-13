@@ -71,6 +71,9 @@
     "opening_window": 3,
     "callback_min_overlap": 0.08,
     "action_deck_types": ["proposal", "kickoff", "weekly", "biweekly", "monthly", "diagnosis", "interim", "final", "briefing"],
+    "advisory_types": ["final", "explainer", "reference", "guide"],
+    "advisory_note": "2026-12-11: 최종보고(의견 제언, 12-01)·참고 장표(11-27)·교육 설명자료(12-04)는 기한·결정 요청·다음 단계를 넣지 않는다. 이 유형은 N41·N44(다음 행동 요구)를 끄고, 마지막 장들에 아래 문구가 있으면 N46 WARN.",
+    "advisory_forbid_regex": "다음\\s?단계|Next\\s?step|회신|결정\\s?요청|까지\\s*(?:결정|회신|확정|착수|제출)|후속\\s?과업|추가\\s?미팅",
     "when_regex": "[0-9]{1,2}\\s*[./]\\s*[0-9]{1,2}|[0-9]{1,2}\\s*월|[0-9]{4}\\s*년|[0-9]\\s*분기|Q[1-4]|[0-9]\\s*주\\s*(?:차|내|후|이내)|차주|다음\\s?주(?!기)|금주|상반기|하반기|연내|즉시|D[-+][0-9]+|'[0-9]{2}\\.[0-9]{1,2}",
     "who_regex": "이너젠|INNerGEN|고객|귀사|당사|담당|팀|부서|본부|PM|PL|실무|경영진|이사회|위원회|[가-힣]{1,8}(?:사|그룹)는|제안사|협의체|WG",
     "generic_phrases": ["감사합니다", "최선을 다하겠습니다", "함께하겠습니다", "함께 하겠습니다", "노력하겠습니다", "기대합니다"]

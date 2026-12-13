@@ -383,7 +383,18 @@ def run(pages: list[StoryPage], deck_type: str | None, rules: dict, source_text:
     if overlap(opening_text, closing_text) < en["callback_min_overlap"]:
         rep.add("WARN", "N40", closing[-1].index,
                 "마무리가 첫 장의 과제·질문으로 돌아오지 않습니다 — 도입의 핵심어로 결론을 다시 말하세요")
-    needs_action = deck_type in en["action_deck_types"] or deck_type is None
+    # Advisory decks (2026-12-11): a final report given as advice, a reference/guide deck or an explainer
+    # carries no deadlines, decision requests or next steps (user rules 11-27, 12-01, 12-04). Instead of
+    # asking for them (N41/N44), flag them when they appear (N46).
+    advisory = deck_type in en.get("advisory_types", [])
+    needs_action = not advisory and (deck_type in en["action_deck_types"] or deck_type is None)
+    if advisory and en.get("advisory_forbid_regex"):
+        for p in closing + ending_pages:
+            for t in [p.title, p.governing, *p.body, *p.slots.values()]:
+                m = t and re.search(en["advisory_forbid_regex"], t)
+                if m:
+                    rep.add("WARN", "N46", p.index, f"{deck_type} 덱은 의견 제언·참고 자료 — 기한·결정 요청·다음 단계('{m.group(0)}')를 빼세요")
+                    break
     if needs_action:
         # An action names its owner and its date in the same line; a date in one
         # schedule row and an owner in another do not make a next step.
@@ -400,7 +411,7 @@ def run(pages: list[StoryPage], deck_type: str | None, rules: dict, source_text:
             if ph in p.all_text and not re.search(en["when_regex"], p.all_text):
                 rep.add("WARN", "N42", p.index, f"맺음 문구 '{ph}'가 구체 행동 없이 쓰였습니다")
                 break
-    if deck_type not in en["closing_exempt_types"] and not any(re.search(en["closing_title_regex"], p.title + " " + " ".join(p.slots)) for p in closing):
+    if not advisory and deck_type not in en["closing_exempt_types"] and not any(re.search(en["closing_title_regex"], p.title + " " + " ".join(p.slots)) for p in closing):
         rep.add("WARN", "N44", closing[-1].index, "마지막 본문 장표들에 결론·시사점·다음 단계 장표가 없습니다(연락처·사례로 끝남)")
     if closing and not (closing[-1].governing or closing[-1].slots):
         rep.add("WARN", "N43", closing[-1].index, "마지막 본문 장표에 결론 메시지(거버닝 또는 결론 박스)가 없습니다")

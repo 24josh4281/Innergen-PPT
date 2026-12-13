@@ -166,6 +166,25 @@ def _ink(t: dict, mb: dict) -> tuple[float, float]:
     return t["y"] - mb.get("ink_top_em", 0.78) * t["size"], last + mb.get("ink_bottom_em", 0.16) * t["size"]
 
 
+def _governing_extra(t: dict | None) -> float:
+    """Height the governing lines after the first add (governing modes, 2026-12-11).
+    The governing box, the rule under it and the body start move down by this much."""
+    return _ink(t, {"ink_bottom_em": 0.0})[1] - t["y"] if t else 0.0
+
+
+SENTENCE_END = re.compile(r"(?<=[가-힣)\]%])[.!?]\s+(?=\S)")
+
+
+def governing_sentences(text: str) -> list[str]:
+    """Sentences of a governing message. A period inside a number (3.0%) is not a break."""
+    return [s.strip(" .") for s in SENTENCE_END.split(text) if s.strip(" .")]
+
+
+def governing_mode(count: int) -> str:
+    """one / two / multi by sentence count (content-principles-v32 §4.4)."""
+    return "one" if count <= 1 else "two" if count == 2 else "multi"
+
+
 def _boxes(p: "Page", mb: dict, skip: tuple = ()) -> list[dict]:
     """Vertical extents of every drawn element; x edges only where they are exact
     (shapes, start/end-anchored text). Text in {{TOKEN}} form has no x edge."""
@@ -186,14 +205,31 @@ def _boxes(p: "Page", mb: dict, skip: tuple = ()) -> list[dict]:
     return out
 
 
+def _governing_lines(p: "Page", g: dict, mb: dict) -> list[dict]:
+    """Further governing lines drawn as their own text objects (blue-bar family: two
+    bullet lines at y68 and y89). Empty unless margin_balance sets sibling_pitch."""
+    pitch, out, last = mb.get("sibling_pitch"), [], g
+    while pitch:
+        nxt = next((t for t in p.texts if t["text"] and last["y"] < t["y"] <= last["y"] + pitch
+                    and _near(t["x"], g["x"], 3) and _near(t["size"], g["size"], 1) and t["fill"] == g["fill"]), None)
+        if nxt is None:
+            break
+        out.append(nxt)
+        last = nxt
+    return out
+
+
 def _governing_gaps(p: "Page", g: dict, mb: dict, floor: float, box: list | None = None) -> list[tuple[str, float, float, float]]:
     """Gap pairs (label, above, below, below-edge y) that must match: governing ink
     between the header and the first body element, or - for a governing box - the box
     between the header and the body plus the ink inside the box."""
     ink_top, ink_bottom = _ink(g, mb)
-    items = [b for b in _boxes(p, mb) if b.get("text") is not g]
+    own = [g] + _governing_lines(p, g, mb)
+    ink_bottom = max(_ink(t, mb)[1] for t in own)
+    items = [b for b in _boxes(p, mb) if not any(b.get("text") is t for t in own)]
     if box:
         bx, by, bw, bh = box
+        bh += _governing_extra(g)
         below = [b["y0"] for b in items if by + bh - 1 <= b["y0"] < floor]
         out = [("상자 안 ", ink_top - by, by + bh - ink_bottom, by + bh)]
         if below:
@@ -210,10 +246,10 @@ def _body_balance(p: "Page", g: dict, fam: dict, mb: dict) -> tuple[float, float
     governing block (ink, box, or the rule right under it); below = to the source-line
     ink (or where the family's source line sits when the page has none)."""
     gv = fam["governing"]
-    ink_bottom = _ink(g, mb)[1]
+    ink_bottom = max(_ink(t, mb)[1] for t in [g] + _governing_lines(p, g, mb))
     block = ink_bottom
     if gv.get("box"):
-        block = max(block, gv["box"][1] + gv["box"][3])
+        block = max(block, gv["box"][1] + gv["box"][3] + _governing_extra(g))
     src = p.source
     floor = _ink(src, mb)[0] if src else fam["source"]["baseline"] - 0.78 * fam["source"]["size"]
     skip = (src["id"],) if src else ()
@@ -483,16 +519,46 @@ def _body_text_size(page: Page, fam: dict, native: tuple) -> float:
     return sizes.most_common(1)[0][0] if sizes else 0.0
 
 
+def _tspan_px(el, default: float) -> float:
+    """A line's own font size: its tspan's, or the largest nested run's, else the text's."""
+    sizes = [float(m.group()) for e in el.iter() if (m := re.match(r"[\d.]+", e.get("font-size") or ""))]
+    return max(sizes) if sizes else default
+
+
+def _big_body_block(page: Page, fam: dict, native: tuple, cap: float):
+    """(size px, text) of the largest multi-line body text (2+ non-empty tspans) above `cap`, else None."""
+    ids, _, _ = native
+    top, bottom = _body_zone(page, fam)
+    chrome = {id(x["el"]) for x in (page.title, page.governing, page.source, page.footer_label, page.page_number) if x}
+    best = None
+    for t in page.texts:
+        if id(t["el"]) in chrome or id(t["el"]) in ids or not top < t["y"] < bottom or t["size"] <= cap:
+            continue
+        # 줄 = <text> 바로 아래 tspan(안쪽 tspan은 같은 줄의 색·굵기 구간)
+        # 큰 줄만 센다: 큰 수치 한 줄 + 작은 설명 한 줄(KPI '1 / 문항', 카드 머리 '회사명 / 업종')은 본문이 아니다.
+        lines = sum(1 for c in t["el"] if str(c.tag).endswith("tspan") and "".join(c.itertext()).strip()
+                    and _tspan_px(c, t["size"]) > cap)
+        if lines >= 2 and (best is None or t["size"] > best[0]):
+            best = (t["size"], t["text"].strip())
+    return best
+
+
 def _plain_page(page: Page, fam: dict, native: tuple) -> bool:
     """A body made of text lines or one bare table only — no boxes, shapes, chart or picture.
 
     2026-10-21~12-04 user (7 times): "도식화가 안 됐고 그냥 나열만", "표 하나 단순하게 넣지 말고"."""
     ids, _, kinds = native
-    if kinds - {"table"} or page.images:
-        return False
     top, bottom = _body_zone(page, fam)
+    # Only a picture inside the body counts: the footer logo sits on every page and used to
+    # switch this check off for the whole deck (found 2026-12-11).
+    if kinds - {"table"} or any(top - 2 <= i["y"] and i["y"] + i["h"] <= bottom + 2 for i in page.images):
+        return False
     boxes = 0
     for el in page.root.iter():
+        # A native table that is part of a diagram (cards, flow, matrix: O04 makes them tables)
+        # names its form in data-diagram-table; "table", "0" and the old "1" stay bare tables.
+        if (el.get("data-diagram-table") or "").strip().lower() not in ("", "0", "1", "table"):
+            return False
         if id(el) in ids or el.get("transform") or _local(el.tag) != "rect":
             continue
         x, y, w, h = (_num(el.get(k), 0.0) for k in ("x", "y", "width", "height"))
@@ -684,7 +750,39 @@ def detect_family(pages: list[Page], declared: str | None, rules: dict) -> str:
         hits = sum(1 for p in sample if any(_near(t["y"], det["title_baseline"], 3) and _near(t["size"], det["title_size"], 1.5) for t in p.texts))
         if hits >= max(1, len(sample) // 2):
             return key
+    if declared is None:
+        # A deck without a declared family may use a family that has no chrome variants (blue bar, lime
+        # point…). Falling straight back to the lecture frame reported every page as C02·G01 (2026-12-13,
+        # 27 pages). The title slot alone is ambiguous, so the fixed atoms must match as well.
+        best, score = None, 0
+        for key, f in fams.items():
+            if key in keys or not f.get("atoms"):
+                continue
+            det = f["detect"]
+            hits = sum(1 for p in sample if all(p.has_atom(a) for a in f["atoms"])
+                       and any(_near(t["y"], det["title_baseline"], 3) and _near(t["size"], det["title_size"], 1.5) for t in p.texts))
+            if hits > score:
+                best, score = key, hits
+        if best and score >= max(1, (len(sample) + 1) // 2):
+            return best
     return declared if declared in fams else (keys[0] if group else "innergen_lecture")
+
+
+def _inherit_balance(fam: dict, rules: dict) -> dict:
+    """Wrapper gates (CDP-KSSB qa_final.py) register the blue-bar geometry under their own
+    family name and replace the governing block, which drops the margin rules. A family with
+    no margin rule of its own takes them from the standard family with the same geometry."""
+    ref = rules["families"].get("innergen_final_report")
+    if not ref or ref is fam or fam["governing"].get("margin_balance"):
+        return fam
+    same = (fam["canvas"] == ref["canvas"] and fam["title"]["baseline"] == ref["title"]["baseline"]
+            and fam["governing"]["baseline"] == ref["governing"]["baseline"] and fam["atoms"] == ref["atoms"])
+    if not same or not ref["governing"].get("margin_balance"):
+        return fam
+    out = {**fam, "governing": {**fam["governing"], "margin_balance": ref["governing"]["margin_balance"]}}
+    if ref.get("body_balance"):
+        out.setdefault("body_balance", ref["body_balance"])
+    return out
 
 
 def _layout_in(layout: str, group: str) -> bool:
@@ -692,7 +790,7 @@ def _layout_in(layout: str, group: str) -> bool:
 
 
 def run(project: Path, deck_type: str | None, register: str, family: str | None, rules: dict,
-        business_type: str | None = None) -> tuple[Report, dict]:
+        business_type: str | None = None, deck_mode: str | None = None) -> tuple[Report, dict]:
     rep = Report()
     svg_dir = project / "svg_output"
     pages = [Page(p, i + 1) for i, p in enumerate(sorted(svg_dir.glob("*.svg")))]
@@ -701,13 +799,24 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
         return rep, {}
 
     prof_file = project / "design_profile_v17.json"
-    if family is None and prof_file.exists():
+    if (family is None or deck_mode is None) and prof_file.exists():
         try:
-            family = json.loads(prof_file.read_text(encoding="utf-8")).get("family")
+            prof = json.loads(prof_file.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
-            family = None
+            prof = {}
+        family = family or prof.get("family")
+        # 확인 화면에서 고른 거버닝 메시지 방식(2026-12-11): one · two · multi.
+        deck_mode = deck_mode or (prof.get("adjustments") or {}).get("governing_mode")
+    # 확인 화면 '내용 구체성'(2026-12-11): 구체형이면 수치 있는 거버닝 비율을 덱 단위로 본다(G07).
+    content_detail = None
+    if prof_file.exists():
+        try:
+            content_detail = (json.loads(prof_file.read_text(encoding="utf-8")).get("adjustments") or {}).get("content_detail")
+        except Exception:  # noqa: BLE001
+            content_detail = None
+    no_number: list[int] = []
     family = detect_family(pages, family, rules)
-    fam = rules["families"][family]
+    fam = _inherit_balance(rules["families"][family], rules)
     for p in pages:
         p.bind(fam)
     # 사용자 고정 규칙(2026-11-19): 장 간지는 장 하나만 크게 보여 주는 chapter 장표를 쓰지 않는다.
@@ -716,6 +825,19 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
         if "chapter" in (p.layout or "") or "_chapter" in p.path.stem:
             rep.add("ERROR", "N30", p.index,
                     "장 간지에 chapter 장표(한 장만 표시)를 썼습니다 — 전체 목차를 다시 넣고 현재 장만 강조하세요")
+    # N30 내용 기준(2026-12-11, 재발 R13): 파일 이름이 content라도 큰 'PART 2'·'02'·'Ⅲ' 한 덩어리와 글 몇 줄뿐인
+    # 쪽은 한 장만 보여 주는 간지다. 목차 행이 없으면 같은 N30.
+    dv = rules.get("divider_content", {})
+    for p in pages[1:-1] if dv else []:
+        if "chapter" in (p.layout or "") or "_chapter" in p.path.stem or "toc" in (p.layout or "") or "toc" in p.path.stem:
+            continue
+        texts = [t for t in p.texts if t["text"].strip()]
+        if not texts or len(texts) > dv.get("max_texts", 8):
+            continue
+        top = sorted(texts, key=lambda t: -t["size"])[:2]
+        if any(t["size"] >= dv.get("min_size_px", 28) and re.search(dv["regex"], t["text"].strip()) for t in top):
+            rep.add(dv.get("level", "ERROR"), "N30", p.index,
+                    "큰 장 번호와 글 몇 줄뿐인 간지입니다 — 전체 목차를 다시 넣고 현재 장만 강조하세요")
     spec = project / "design_spec.md"
     spec_text = spec.read_text(encoding="utf-8") if spec.exists() else ""
     if deck_type is None and spec_text:
@@ -740,8 +862,13 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
     # ---- C: chrome / geometry
     gv = fam["governing"]
     for p in content:
+        gov_extra = _governing_extra(p.governing) if p.governing is not None else 0.0
         for atom in fam.get("atoms", []):
-            if not p.has_atom(atom):
+            found = p.has_atom(atom)
+            if not found and gov_extra and str(atom.get("id", "")).startswith("governing") and "y" in atom:
+                # 거버닝이 여러 줄이면 거버닝 밑선·상자는 늘어난 줄만큼 내려간다(v40 거버닝 3종).
+                found = p.has_atom({**atom, "y": atom["y"] + gov_extra})
+            if not found:
                 rep.add("ERROR", "C01", p.index, f"고정 요소 '{atom['id']}'({atom['type']})가 기준 위치에 없습니다")
         if p.title is None:
             rep.add("ERROR", "C02", p.index, f"제목(x{fam['title']['x']}, 기준선 {fam['title']['baseline']}, {fam['title']['size']}px)을 찾지 못했습니다")
@@ -750,8 +877,10 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
             if abs(t["x"] - fam["title"]["x"]) > fam["title"].get("tolerance", 3) or t["fill"] != fam["title"]["fill"].upper() or t["weight"] not in ("700", "bold"):
                 rep.add("WARN", "C02", p.index, f"제목 위치·색·굵기가 기준과 다릅니다 (x={t['x']:g}, fill={t['fill']}, weight={t['weight']})")
         if gv.get("box"):
-            gb = gv["box"]
-            if not any(abs(r["x"] - gb[0]) <= 1 and abs(r["y"] - gb[1]) <= 1 and abs(r["w"] - gb[2]) <= 1 and abs(r["h"] - gb[3]) <= 1 for r in p.rects):
+            gb = list(gv["box"])
+            gb[3] = round(gb[3] + _governing_extra(p.governing), 2)  # 줄이 늘면 상자도 그만큼 길어진다
+            if not any(abs(r["x"] - gb[0]) <= 1 and abs(r["y"] - gb[1]) <= 1 and abs(r["w"] - gb[2]) <= 1
+                       and abs(r["h"] - gb[3]) <= 1 for r in p.rects):
                 rep.add("ERROR", "C03", p.index, f"거버닝 박스({','.join(str(v) for v in gb)})가 없습니다")
         if p.governing is not None:
             g = p.governing
@@ -766,7 +895,7 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                     if abs(top - bottom) > mb.get("tolerance", 4):
                         hint = (f"거버닝 기준선을 y{g['y'] + (bottom - top) / 2:.1f}로" if label != "상자 " else
                                 f"상자를 y{gv['box'][1] + (bottom - top) / 2:.1f}로")
-                        rep.add("ERROR", "C09", p.index,
+                        rep.add(mb.get("level", "ERROR"), "C09", p.index,
                                 f"거버닝 {label}위·아래 여백이 다릅니다: 위 {top:.1f}px, 아래(y{edge:g}까지) {bottom:.1f}px — "
                                 f"{hint} 옮기거나 본문 시작을 y{edge - (bottom - top):.1f}로 맞추세요")
                 bb = fam.get("body_balance")
@@ -776,13 +905,13 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                     if abs(above - below) > bb.get("tolerance", 6):
                         # 아래가 크게 비는 쪽만 오류다(하단 공백). 사유를 적은 자유 배치 장표는 경고로 둔다.
                         free = bool(p.root.get("data-balance-exempt"))
-                        level = "ERROR" if below - above > bb.get("error_tolerance", 24) and not free else "WARN"
+                        level = bb.get("level", "ERROR") if below - above > bb.get("error_tolerance", 24) and not free else "WARN"
                         rep.add(level, "C10", p.index,
                                 f"본문 위·아래 여백이 다릅니다: 거버닝까지 {above:.1f}px, 출처 줄까지 {below:.1f}px — "
                                 f"본문을 {'늘려' if below > above else '줄여'} 아래 여백을 {above:.1f}px로 맞추세요")
                     if left == left and right == right and abs(left - right) > bb.get("lr_tolerance", 2):
                         free = bool(p.root.get("data-balance-exempt"))
-                        level = "ERROR" if abs(left - right) > bb.get("lr_error_tolerance", 12) and not free else "WARN"
+                        level = bb.get("level", "ERROR") if abs(left - right) > bb.get("lr_error_tolerance", 12) and not free else "WARN"
                         rep.add(level, "C10", p.index, f"본문 좌우 여백이 다릅니다: 왼쪽 {left:.1f}px, 오른쪽 {right:.1f}px")
         if p.source is None:
             key = p.layout.lower()
@@ -803,10 +932,22 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
 
     # ---- fonts & colors
     fams_ok = rules["font"]["required_families"]
+    # 사용자 반복 지적(2026-11-06·11-08 맑은 고딕). 허용 목록의 'Malgun Gothic'은 대체(fallback)용일 뿐이라
+    # 스택 첫 글꼴이 맑은 고딕이면 모든 계열에서 ERROR, 오리지널(innergen_basic*)은 11-08부터 대체도 금지.
+    no_fallback = family.startswith(tuple(rules["font"].get("no_malgun_fallback_families", ["innergen_basic"])))
     for p in pages:
         for t in p.texts:
-            if t["family"] and not any(f in t["family"] for f in fams_ok):
-                rep.add("ERROR", "C08", p.index, f"글꼴 '{t['family'][:30]}' — 허용 가족({', '.join(fams_ok)}) 아님")
+            stack = t["family"] or ""
+            if stack and not any(f in stack for f in fams_ok):
+                rep.add("ERROR", "C08", p.index, f"글꼴 '{stack[:30]}' — 허용 가족({', '.join(fams_ok)}) 아님")
+                break
+            first = stack.split(",")[0].replace("&quot;", "").strip(" '\"")
+            if first.lower().startswith("malgun") or first.startswith("맑은") or \
+                    (no_fallback and ("Malgun" in stack or "맑은" in stack)):
+                rep.add("ERROR", "C08", p.index,
+                        f"글꼴 '{stack[:40]}' — 맑은 고딕은 " + ("이 계열에서 대체 글꼴로도 쓰지 않습니다"
+                                                         if no_fallback and not first.lower().startswith("malgun")
+                                                         else "첫 글꼴로 쓰지 않습니다") + " (계열 글꼴로)")
                 break
         ft = fam["footer"]
 
@@ -826,7 +967,13 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
     regs = Counter()
     seen: list[tuple[int, str]] = []
     weak: list[int] = []
+    thin_core: list[int] = []
     max_lines = int(gv.get("max_lines", 1))
+    # 덱 거버닝 방식(확인 화면 governing_mode, 2026-12-11). 없으면 3종 모두 허용.
+    deck_rules = gr.get("modes", {}).get("deck", {})
+    deck_cfg = deck_rules.get(deck_mode or "", {}) if gr.get("modes", {}).get("enabled", True) else {}
+    deck_label = gr.get("modes", {}).get(deck_mode or "", {}).get("label", deck_mode or "")
+    deck_modes: list[str] = []
     one_line_chars = int(gv["inner_width"] / gv["size"] * gr.get("line_fill_ratio", 0.97))
     for p in content:
         g = p.governing
@@ -842,9 +989,81 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                 break
         seen.append((p.index, text))
         n = len(g["lines"])
-        if n > max_lines:
-            rep.add("ERROR", "G04", p.index, f"거버닝이 {n}줄입니다(최대 {max_lines}줄)")
         cnt = len(text.replace(" ", ""))
+        # 거버닝 3종(2026-12-11 사용자): 한 문장(두 줄까지) · 두 문장 · 여러 문장(본문 역할, 아래는 도식).
+        modes = gr.get("modes", {})
+        sents = governing_sentences(text)
+        mode = governing_mode(len(sents))
+        mcfg = modes.get(mode, {}) if modes.get("enabled", True) else {}
+        limit = max(max_lines, int(mcfg.get("max_lines", max_lines)))
+        if mcfg.get("strict"):  # 2026-12-11 사용자: 두 문장은 두 줄을 넘으면 안 된다(계열 한도보다 우선)
+            limit = int(mcfg["max_lines"])
+        if n > limit:
+            rep.add("ERROR", "G04", p.index,
+                    f"거버닝이 {n}줄입니다({mcfg.get('label', '거버닝')} 최대 {limit}줄)")
+        if deck_cfg and len(sents) > int(deck_cfg.get("max_sentences", 4)):
+            rep.add("ERROR", "G12", p.index,
+                    f"덱 거버닝 방식이 '{deck_label}'인데 이 쪽은 {len(sents)}문장입니다"
+                    f"(최대 {deck_cfg['max_sentences']}문장) — 확인 화면에서 고른 방식대로 줄여 쓰세요")
+        deck_modes.append(mode)
+        if mcfg:
+            declared = g["el"].get("data-governing-mode")
+            if declared and declared != mode:
+                rep.add("ERROR", "G12", p.index,
+                        f"거버닝을 '{declared}'로 적었는데 문장이 {len(sents)}개입니다"
+                        f"(one 1개 · two 2개 · multi 3개 이상)")
+            most = int(modes.get("multi", {}).get("sentences", [3, 4])[1])
+            if len(sents) > most:
+                rep.add("ERROR", "G12", p.index,
+                        f"거버닝이 {len(sents)}문장입니다(최대 {most}문장) — 넘는 내용은 본문 도식으로 옮기세요")
+            if mode != "one":
+                floor_chars = int(modes.get("min_sentence_chars", 10))
+                thin = [s for s in sents if len(s.replace(" ", "")) < floor_chars]
+                if thin:
+                    rep.add("WARN", "G12", p.index,
+                            f"거버닝 문장 '{thin[0][:16]}'이 {floor_chars}자 미만입니다 — 앞 문장에 붙이거나 내용을 채우세요")
+                if detect_register(sents[0], gr) == "noun":
+                    rep.add("WARN", "G12", p.index, "첫 문장이 결론(판단 문장)이 아닙니다 — 결론을 맨 앞에 두세요")
+                repeat = modes.get("repeat_similarity", 0.6)
+                if any(_similar(a, b) >= repeat for a, b in zip(sents, sents[1:])):
+                    rep.add("WARN", "G12", p.index, "이어지는 거버닝 문장이 앞 문장을 되풀이합니다 — 근거·시사점을 쓰세요")
+            if mode == "multi" and mcfg.get("needs_diagram", True) and _plain_page(p, fam, _native_parts(p)):
+                rep.add("ERROR", "G12", p.index,
+                        "여러 문장 거버닝은 본문 역할입니다 — 아래는 도식이어야 합니다(글 줄·표 하나만 있음)")
+        # 깊이 점검(2026-12-11 사용자 승인): 정도어 · 판단 두 개 · 둘째 문장 · 마지막 문장.
+        depth = gr.get("depth", {})
+        if depth.get("enabled", True) and mcfg and not g["el"].get("data-governing-exempt"):
+            num, basis = gr["number_pattern"], gr.get("core", {}).get("basis_pattern", "")
+            impl = depth.get("implication_pattern", "")
+            for s in sents:
+                v = re.search(depth["vague_pattern"], s) if depth.get("vague_pattern") else None
+                if v and not re.search(num, s):
+                    rep.add("WARN", "G14", p.index,
+                            f"정도어 '{v.group(0)}'에 수치가 없습니다 — 얼마나·몇 개인지 숫자나 기준으로 바꾸세요")
+                    break
+            if mode == "one" and depth.get("double_pattern"):
+                d = re.search(depth["double_pattern"], text)
+                if d:
+                    rep.add("WARN", "G14", p.index,
+                            f"한 문장에 판단이 두 개입니다('{d.group(0)}') — 하나만 남기거나 두 문장으로 나누세요")
+            if mode == "two" and impl:
+                first_nums = set(re.findall(r"[0-9０-９][0-9０-９.,]*", sents[0]))
+                new_num = [n for n in re.findall(r"[0-9０-９][0-9０-９.,]*", sents[1]) if n not in first_nums]
+                if not new_num and not re.search(impl, sents[1]) and not (basis and re.search(basis, sents[1])):
+                    rep.add("WARN", "G14", p.index,
+                            "둘째 문장에 새 수치도 근거·함의도 없습니다 — 이유(…에 따라)나 독자가 할 일을 쓰세요")
+            if mode == "multi" and impl and not re.search(impl, sents[-1]):
+                rep.add("WARN", "G14", p.index,
+                        "마지막 문장에 함의·행동이 없습니다 — 그래서 무엇을 해야 하는지로 끝내세요")
+        # 핵심 없는 거버닝(2026-12-11 사용자: '너무 단편적이거나 짧고 핵심이 담겨 있지 않다').
+        core = gr.get("core", {})
+        if core.get("enabled", True) and core.get("basis_pattern") and cnt >= gr["min_chars"] and \
+                not g["el"].get("data-governing-exempt"):
+            if cnt < core.get("min_chars", 30) and not re.search(gr["number_pattern"], text) \
+                    and not re.search(core["basis_pattern"], text):
+                thin_core.append(p.index)
+                rep.add("WARN", "G13", p.index,
+                        f"거버닝에 판단만 있고 근거가 없습니다({cnt}자) — 수치·기준·기한이나 이유(…해서, …에 따라)를 넣으세요")
         for ln in g["lines"]:
             if _glyph_width(ln, g["size"]) > gv["inner_width"]:
                 rep.add("WARN", "G04", p.index, f"거버닝이 영역 폭({gv['inner_width']}px)을 넘습니다: '{ln[:30]}…'")
@@ -881,8 +1100,18 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                 rep.add(bs.get("level", "ERROR"), "G11", p.index,
                         f"본문 글자({body:g}px)가 거버닝({g['size']:g}px)보다 큽니다 — 거버닝을 본문 이상으로 "
                         f"키우거나 본문을 거버닝 이하로(채움은 줄간격·상자 높이로)")
+            else:
+                # 주입 시험(2026-12-11): 여러 줄 본문 한 곳만 키우면 최빈 크기가 그대로라 G11이 지나가고,
+                # PPTX 쪽 CB22는 거버닝이 두 줄 글머리표인 블루 바 판형에서 거버닝을 못 찾아 건너뛴다.
+                # 본문 영역의 여러 줄(tspan 2개 이상) 글 상자 하나라도 거버닝보다 크면 G11.
+                big = _big_body_block(p, fam, _native_parts(p), g["size"] + bs.get("tolerance_px", 0.3))
+                if big:
+                    rep.add(bs.get("level", "ERROR"), "G11", p.index,
+                            f"여러 줄 본문('{big[1][:16]}')이 {big[0]:g}px로 거버닝({g['size']:g}px)보다 큽니다 — "
+                            f"글자를 키우지 말고 줄간격·상자 높이·표로 채우세요")
         if not re.search(gr["number_pattern"], text):
             rep.add("INFO", "G07", p.index, "거버닝에 수치가 없습니다(현황·판단 장표면 핵심 수치 1개 권장)")
+            no_number.append(p.index)
         reg = detect_register(text.rstrip(" ."), gr)
         regs[(p.index, reg)] = 1
         # 사용자 반복 지적(2026-11-22): 거버닝이 너무 단순함 — 주제 라벨이나 짧은 한마디는 거버닝이 아니다.
@@ -896,6 +1125,39 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                             f"거버닝이 단순합니다({cnt}자, 수치 없음) — 대상 + 판단 + 근거(수치·기준·기한)를 한 줄에 담으세요")
         elif cnt < gr["min_chars"]:
             weak.append(p.index)
+            # 주입 시험(2026-12-11): '실행 방법' 같은 주제 라벨 한 장은 덱 비율(30%)에 묻혀 WARN으로만 지나갔다.
+            # 숫자 없이 명사로 끝나는 짧은 거버닝은 장표 하나만으로 ERROR(의도한 문장은 data-governing-exempt).
+            if simple.get("enabled", True) and reg == "noun" and \
+                    not re.search(gr["number_pattern"], text) and not g["el"].get("data-governing-exempt"):
+                rep.add(simple.get("label_level", "ERROR"), "G09", p.index,
+                        f"거버닝이 주제 라벨입니다('{text[:20]}', {cnt}자) — '대상 + 판단 + 근거' 문장으로")
+    # 요약 쪽 문장 ↔ 상세 쪽 거버닝(2026-12-11 사용자 승인, G15 WARN).
+    depth = gr.get("depth", {})
+    if depth.get("enabled", True) and depth.get("summary_pattern"):
+        pat = re.compile(depth["summary_pattern"], re.I)
+
+        def _is_summary(p):
+            return bool(pat.search(p.layout + " " + p.role + " " + (p.title["text"] if p.title else "")))
+
+        def _pairs(s):
+            s = _norm(s)
+            return {s[i:i + 2] for i in range(len(s) - 1)}
+        details = [_pairs(p.governing["text"]) for p in content if p.governing is not None and not _is_summary(p)]
+        for p in content:
+            if not details or not _is_summary(p):
+                continue
+            skip = {id(t["el"]) for t in (p.title, p.governing) if t}
+            body = [t["text"] for t in p.texts if id(t["el"]) not in skip and t["size"] >= fam["min_px"]["content"]
+                    and len(t["text"].replace(" ", "")) >= depth.get("summary_min_chars", 14)]
+            loose = []
+            for s in body:
+                sp = _pairs(s)
+                if sp and max(len(sp & d) / len(sp) for d in details) < depth.get("summary_match", 0.25):
+                    loose.append(s)
+            if len(body) >= 2 and len(loose) * 2 > len(body):
+                rep.add("WARN", "G15", p.index,
+                        f"요약 쪽 문장 {len(loose)}/{len(body)}개가 상세 쪽 거버닝과 이어지지 않습니다"
+                        f"('{loose[0][:22]}…') — 요약 문장과 상세 쪽 거버닝을 같은 판단으로 맞추세요")
     simple = gr.get("simple", {})
     governed = sum(1 for p in content if p.governing is not None)
     if simple.get("enabled", True) and governed >= simple.get("min_pages", 4) and \
@@ -903,6 +1165,25 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
         rep.add("ERROR", "G09", 0,
                 f"단순한 거버닝이 {len(weak)}/{governed}장입니다(허용 {simple.get('max_share', 0.3):.0%}) — "
                 f"P{', P'.join(str(i) for i in weak[:12])}: 주제 라벨·짧은 명사구를 '대상 + 판단 + 근거' 문장으로 다시 쓰세요")
+    number_floor = gr.get("specific_min_number_share", 0.3)
+    if content_detail == "specific" and governed >= simple.get("min_pages", 4) and \
+            (governed - len(no_number)) / governed < number_floor:
+        rep.add("WARN", "G07", 0,
+                f"내용 구체성을 '구체형'으로 골랐는데 수치가 있는 거버닝이 {governed - len(no_number)}/{governed}장입니다"
+                f"(기준 {number_floor:.0%} 이상) — 현황·판단 장표의 거버닝에 핵심 수치를 넣거나 '요약형'으로 바꾸세요")
+    share_floor = deck_cfg.get("min_share")
+    if share_floor and len(deck_modes) >= simple.get("min_pages", 4):
+        matched = sum(1 for m in deck_modes if m == deck_mode)
+        if matched / len(deck_modes) < share_floor:
+            rep.add("WARN", "G12", 0,
+                    f"덱 거버닝 방식이 '{deck_label}'인데 그 방식으로 쓴 쪽이 {matched}/{len(deck_modes)}장입니다"
+                    f"(기준 {share_floor:.0%} 이상) — 대부분의 쪽을 같은 방식으로 맞추세요")
+    core = gr.get("core", {})
+    if core.get("enabled", True) and governed >= simple.get("min_pages", 4) and \
+            len(thin_core) / governed > core.get("max_share", 0.3):
+        rep.add("ERROR", "G13", 0,
+                f"근거 없는 거버닝이 {len(thin_core)}/{governed}장입니다(허용 {core.get('max_share', 0.3):.0%}) — "
+                f"P{', P'.join(str(i) for i in thin_core[:12])}: 수치·기준·기한이나 이유를 넣어 다시 쓰세요")
     reg_counts = Counter(r for (_, r) in regs)
     main_reg = register
     if register == "auto":
@@ -931,11 +1212,11 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
         rep.add("WARN", "T03", 0, f"제목 번호가 일부 장표에만 있습니다 ({numbered}/{len(titles)})")
     tc = Counter(_norm(re.sub(r"\(\d+/\d+\)|\(계속\)", "", t)) for _, t in titles)
     for key, c in tc.items():
-        if c >= tr["repeat_limit"]:
+        if c >= tr["repeat_limit"] and not re.match(r"목차|차례|contents", key):  # dividers repeat the TOC page
             pages_ = [p.index for p, t in titles if _norm(re.sub(r"\(\d+/\d+\)|\(계속\)", "", t)) == key]
             marks = [t for p, t in titles if p.index in pages_ and re.search(r"\(\d+/\d+\)", t)]
             if len(marks) < c:
-                rep.add("WARN", "T04", pages_[0], f"같은 제목이 {c}장 반복됩니다(P{pages_}) — (n/N) 표기 또는 거버닝 차별화")
+                rep.add(tr.get("repeat_level", "WARN"), "T04", pages_[0], f"같은 제목이 {c}장 반복됩니다(P{pages_}) — 장표마다 제목에 주제를 적으세요('절 : 주제'), 이어지는 장표는 (n/N) 표기")
 
     # ---- O: TOC ↔ chapters
     def _is_toc(layout):
@@ -969,6 +1250,48 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
                 rep.add(st.get("level", "ERROR"), "O04", p.index,
                         f"표 그룹 '{gid}'에 data-pptx-native=\"table\"이 없어 PPTX에서 표가 아닌 도형·글상자로 나옵니다 — "
                         "표 페이로드(<metadata data-pptx-native=\"table\">)로 감싸고 --native-objects로 내보내세요")
+    # O05 (2026-12-11, 재발 R19): 네이티브 표는 <metadata>로 다시 만든다. 보이는 SVG 글자만 고치면 미리보기는
+    # 바뀌어도 PPTX에는 옛 글자·크기가 나간다 — 보이는 글자가 메타데이터에 없거나 크기가 다르면 알린다.
+    mm = rules.get("native_objects", {}).get("svg_metadata_mismatch", {"enabled": True, "level": "WARN"})
+    if mm.get("enabled", True):
+        text_keys = {"", "text", "rows", "columns", "label", "title", "header", "headers", "cells",
+                     "paragraphs", "runs", "lines"}
+
+        def _flat(v, out: list, sizes: list, key: str = "") -> None:
+            if isinstance(v, str):
+                if key in text_keys:  # cell text only — never colour/align/border strings
+                    out.append(v)
+            elif isinstance(v, (int, float)) and "size" in key:
+                sizes.append(float(v))
+            elif isinstance(v, list):
+                for x in v:
+                    _flat(x, out, sizes, key)
+            elif isinstance(v, dict):
+                for k, x in v.items():
+                    _flat(x, out, sizes, k)
+
+        for p in pages:
+            by_el = {id(t["el"]): t for t in p.texts}
+            for el in p.root.iter():
+                if (el.get("data-pptx-native") or "").strip() != "table":
+                    continue
+                md = next((c for c in el if _local(c.tag) == "metadata"), None)
+                try:
+                    tb = json.loads(md.text or "{}") if md is not None else {}
+                except ValueError:
+                    continue
+                strs, sizes = [], []
+                _flat(tb, strs, sizes)
+                blob = re.sub(r"\s+", "", "".join(strs))
+                if not blob:
+                    continue
+                vis = [by_el[id(d)] for d in el.iter() if id(d) in by_el and by_el[id(d)]["text"].strip()]
+                lost = [t["text"].strip() for t in vis if re.sub(r"\s+", "", t["text"]) not in blob]
+                off = [t["size"] for t in vis if sizes and t["size"] > 0 and min(abs(t["size"] - s) for s in sizes) > 0.6]
+                if lost or off:
+                    what = f"글자 '{lost[0][:20]}'" if lost else f"크기 {off[0]:g}px(메타데이터 {', '.join(f'{s:g}' for s in sorted(set(sizes)))})"
+                    rep.add(mm.get("level", "WARN"), "O05", p.index,
+                            f"네이티브 표의 보이는 SVG {what}가 <metadata>와 다릅니다 — PPTX는 메타데이터로 만들어지므로 메타데이터를 고치세요")
     if toc_pages:
         toc = toc_pages[0]
         items = [t["text"] for t in toc.texts if _slot(t, fam.get("toc_item_regex", r"toc-(item-)?\d+-title"))]
@@ -1020,7 +1343,8 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
             rep.add(level, "S05", 0,
                     f"도식 없는 장표(글 나열·표 하나뿐)가 {len(plain)}/{len(content)}장({share:.0%}, 허용 "
                     f"{pp.get('max_share', 0.5):.0%})입니다 — P{', P'.join(str(i) for i in plain[:12])}: "
-                    f"단계·비교·구조를 카드·흐름·매트릭스 도식으로 바꾸세요")
+                    f"단계·비교·구조를 카드·흐름·매트릭스 도식으로 바꾸세요"
+                    + ("" if deck_type else " (덱 유형 미지정이라 경고 — 교육·제안·설명 덱은 --deck-type을 주면 오류)"))
     # R01 (content-requirements) supersedes S03 for the report types it covers.
     covered = content_spec is not None and deck_type in content_spec["report_types"]
     if deck_type:
@@ -1125,6 +1449,18 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
             seen_words.add(hit["word"])
             rep.add(hit["level"], "W01", p.index, bw.message(hit))
 
+    # ---- S06 (2026-12-11; 사용자 12-04): 교육 설명자료(explainer)는 읽고 이해하는 해설 — 학습 목표·점검
+    # 질문·자가진단·퀴즈 쪽을 넣지 않는다. 규칙 문장만 있던 것을 게이트로(재발 R21).
+    ex = rules.get("explainer_forbid", {})
+    if deck_type in ex.get("deck_types", []):
+        for p in pages:
+            for t in p.texts:
+                m = re.search(ex["regex"], t["text"])
+                if m:
+                    rep.add(ex.get("level", "ERROR"), "S06", p.index,
+                            f"설명자료에 '{m.group(0)}' 쪽·문구가 있습니다 — 학습 목표·점검 질문·자가진단 없이 설명만")
+                    break
+
     # ---- M: editable equations (v30). Formulas must be data-pptx-equation
     # carriers so they export as native OMML; reduction decks are strict.
     strict_math = (business_type or "").startswith("reduction")
@@ -1159,7 +1495,7 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
 
     summary = {
         "project": str(project), "family": family, "deck_type": deck_type, "business_type": business_type,
-        "register": main_reg, "sections_missing": content_res.get("sections_missing", []),
+        "register": main_reg, "governing_mode": deck_mode, "sections_missing": content_res.get("sections_missing", []),
         "pages": len(pages), "content_pages": len(content),
         "errors": rep.count("ERROR"), "warnings": rep.count("WARN"), "infos": rep.count("INFO"),
         "layouts": dict(Counter(p.layout for p in pages)),
@@ -1171,7 +1507,7 @@ def write_report(project: Path, rep: Report, summary: dict, json_out: Path | Non
     out_dir = project / "analysis"
     out_dir.mkdir(exist_ok=True)
     md = [f"# INNerGEN QA/QC 보고 — {project.name}", "",
-          f"- 계열: {summary.get('family')} · 덱 유형: {summary.get('deck_type') or '미지정'} · 사업 성격: {summary.get('business_type') or '미지정'} · 거버닝 문체 기준: {summary.get('register')}",
+          f"- 계열: {summary.get('family')} · 덱 유형: {summary.get('deck_type') or '미지정'} · 사업 성격: {summary.get('business_type') or '미지정'} · 거버닝 문체 기준: {summary.get('register')} · 거버닝 방식: {summary.get('governing_mode') or '미지정'}",
           f"- 장수 {summary.get('pages')} (본문 {summary.get('content_pages')}) · ERROR {summary.get('errors')} · WARN {summary.get('warnings')} · INFO {summary.get('infos')}", "",
           "| 수준 | 코드 | 장 | 내용 |", "|---|---|---|---|"]
     order = {"ERROR": 0, "WARN": 1, "INFO": 2}
@@ -1194,13 +1530,16 @@ def main(argv=None) -> int:
     ap.add_argument("--business-type", default=None, help="cdp_disclosure|regulatory|reduction|inventory|lca_product|climate_risk|esg_rating|climate_education|climate_tech (default: design_spec.md innergen_business_type)")
     ap.add_argument("--register", default="auto", choices=["auto", "external", "internal"])
     ap.add_argument("--family", default=None, help="innergen_basic|innergen_basic_slim|innergen_basic_proposal|innergen_lecture|innergen_lecture_v20|innergen_business|innergen_final_report|client_c_final_report|innercarry (default: design_profile_v17.json + chrome detection)")
+    ap.add_argument("--governing-mode", default=None, choices=["one", "two", "multi"],
+                    help="deck governing-message mode (default: design_profile_v17.json adjustments.governing_mode from the Confirm UI)")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--json", type=Path, default=None)
     ap.add_argument("--no-write", action="store_true",
                     help="check only: do not write <project>/analysis/innergen_qaqc_report.* (use for trial runs on someone else's project)")
     args = ap.parse_args(argv)
     rules = json.loads(RULES_PATH.read_text(encoding="utf-8"))
-    rep, summary = run(args.project, args.deck_type, args.register, args.family, rules, args.business_type)
+    rep, summary = run(args.project, args.deck_type, args.register, args.family, rules, args.business_type,
+                       args.governing_mode)
     if args.no_write:
         if args.json:
             args.json.write_text(json.dumps({"summary": summary, "items": rep.items}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

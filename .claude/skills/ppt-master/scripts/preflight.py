@@ -166,6 +166,44 @@ def check_codex_stubs() -> list[str]:
     ]
 
 
+GATE_FILES = ("innergen_qaqc.py", "content_balance_check.py", "pptx_fill_check.py", "business_wording.py")
+
+
+def check_runtime_gate_parity() -> list[str]:
+    """INNerGEN package drift (2026-12-11): the pinned runtime package named in
+    workflows/innergen-package.md carries its own copy of the QA gate. When that
+    copy differs from the repo copy, running the package's gate silently skips
+    the newer checks (the 11-08 copy had no CB13–CB22, W01, G10/G11, S05, C09,
+    N30). WARN only: the runtime folder is local and untracked, and refreshing
+    it is the user's decision."""
+    import hashlib
+    import re as _re
+    scripts = Path(__file__).resolve().parent
+    repo = scripts.parents[3]
+    doc = scripts.parent / "workflows" / "innergen-package.md"
+    if not doc.exists():
+        return []
+    m = _re.search(r"chatgpt-package/([0-9a-f]{16})/innergen-deck", doc.read_text(encoding="utf-8"))
+    if m is None:
+        return []
+    pkg_id = m.group(1)
+    pkg = repo / "runtime" / "chatgpt-package" / pkg_id / "innergen-deck" / "scripts"
+    if not pkg.is_dir():
+        return []
+
+    def digest(p: Path) -> str | None:
+        return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None
+
+    differ = [n for n in GATE_FILES if digest(scripts / n) != digest(pkg / n)]
+    if not differ:
+        return []
+    return [
+        f"INNerGEN runtime package {pkg_id} has a different QA gate copy "
+        f"({', '.join(differ)}) — run the repo copy "
+        f"(.claude/skills/ppt-master/scripts/innergen_qaqc.py); refreshing the package is a user decision"
+    ]
+
+
 def check_officecli() -> list[str]:
     if shutil.which("officecli"):
         return []
@@ -193,7 +231,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     failures = check_core_deps() + check_codex_stubs()
-    warnings = check_optional_deps() + check_fonts() + check_officecli()
+    warnings = check_optional_deps() + check_fonts() + check_officecli() + check_runtime_gate_parity()
     if args.needs_images:
         warnings += check_image_backend()
 

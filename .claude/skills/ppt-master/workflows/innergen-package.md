@@ -27,6 +27,11 @@ The original 2026-10-23 ZIP and the 2026-10-25 v34 runtime (`0e45f96fcc4c9f74`) 
   request to ask about missing preferences.
 - Validate one representative page before drawing the remaining pages in batches.
   Run all four package checks, inspect the storyline ghost and disclose self-review.
+  The QA/QC gate is the repo copy, not the pinned package copy (the package's
+  `innergen_qaqc.py`/`content_balance_check.py` are the 2026-11-08 versions without
+  CB13–CB22, W01, G10/G11, S05, C09 or N30): run
+  `python .claude/skills/ppt-master/scripts/innergen_qaqc.py <project> --family <family>`
+  from the repo root before and after export; export only with ERROR 0.
   A sample conversion alone is not whole-deck content or visual verification.
   Fix substantive errors, at most two evidence-based repair rounds per run;
   never label an unresolved deck complete.
@@ -74,7 +79,7 @@ different deck.
      `structure_standard_version: "19"`, `work_mode: "standard"`, and the
      family's canvas.
    - `lang: "ko"`, `page_count`, `audience`, `density`, `font_family`,
-     `governing_lines` and `content_detail`.
+     `governing_lines`, `governing_mode` and `content_detail`.
    The field contract is `scripts/docs/confirm_ui.md` ("Unified outline, files
    and design" and "INNerGEN / INNerCarry compact chooser").
 3. Launch and wait, with a 600000 ms tool timeout, then print the page URL from
@@ -86,7 +91,8 @@ different deck.
    `result.json` with `confirm_trigger: "chat"` yourself.
 4. Read `result.json`. Apply the family, report/business type, delivery mode,
    structure choice, typography and density options, `work_mode`, page count,
-   `content_review_edits.overall` and each `content_material_files` upload
+   `governing_mode` (write every governing message in that mode;
+   `governing-modes-v40.md`), `content_review_edits.overall` and each `content_material_files` upload
    (stored in `sources/intake/`) to the outline before drawing. Record the
    confirmed values in the deck's spec lock.
 5. Run `server.py <deck> --shutdown` on every path, including the chat

@@ -1658,9 +1658,16 @@ def table_layout_check(root, page: int) -> list[dict]:
 
 def fit_tables_xml(xml: bytes) -> tuple[bytes, list[str]]:
     """layout_tables, fit_tables and center_equations on one slide part; the bytes come back unchanged
-    when nothing needed fitting."""
+    when nothing needed fitting. The table layout repeats until it settles (three passes at most): a
+    row fit can strand a word that only the next layout pass widens, and CB21 would then report a
+    table the export claims to have fixed."""
     root = etree.fromstring(xml)
     notes = layout_tables(root) + fit_tables(root) + center_equations(root)
+    for _ in range(2):
+        again = layout_tables(root)
+        if not again:
+            break
+        notes += again + fit_tables(root)
     return (etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True) if notes else xml), notes
 
 
@@ -1828,36 +1835,67 @@ def _runs_pt(el) -> list[tuple[float, int]]:
     return out
 
 
-def governing_shape(root, sw: float, sh: float):
-    """The governing line: the topmost wide one-paragraph text under the page title (top 30 %, ≥ 60 %
-    of the slide width, below the title band). None when the page has none (cover, divider)."""
-    best = None
+GOV_MARKS = {"•", "·", "▪", "■", "●", "-", "–"}
+
+
+def _sp_text(sp) -> str:
+    return "".join(t.text or "" for t in sp.iter("{%s}t" % NS["a"])).strip()
+
+
+def governing_lines(root, sw: float, sh: float) -> list:
+    """The governing shapes, top first. Either the topmost wide one-paragraph text under the page title
+    (8–30 % down, ≥ 60 % of the slide width, ≤ 24 pt), or — 블루 바 판형 (2026-12-11) — the run of
+    bullet lines at the top of that band, each a lone marker shape ('•') with its text shape beside it
+    (each 49–63 % wide, so the width rule alone found none and CB22 skipped the page). [] on a cover or
+    divider."""
+    wide, marks, texts = None, [], []
     for sp in root.iter("{%s}sp" % NS["p"]):
         g = _xfrm(sp)
         paras = [p for p in sp.findall("p:txBody/a:p", NS) if "".join(t.text or "" for t in p.iter("{%s}t" % NS["a"])).strip()]
-        if g is None or len(paras) != 1 or not _runs_pt(sp):
+        if g is None or len(paras) != 1 or not _runs_pt(sp) or not 0.08 * sh <= g[1] <= 0.3 * sh:
             continue
-        x, y, w, h = g
-        if (0.08 * sh <= y <= 0.3 * sh and w >= 0.6 * sw and max(s for s, _ in _runs_pt(sp)) <= 24
-                and (best is None or y < best[0])):      # a cover title (36 pt) is not a governing line
-            best = (y, sp)
-    return best[1] if best else None
+        if max(s for s, _ in _runs_pt(sp)) > 24:          # a cover title (36 pt) is not a governing line
+            continue
+        if _sp_text(sp) in GOV_MARKS:
+            marks.append(g)
+            continue
+        texts.append((g, sp))
+        if g[2] >= 0.6 * sw and (wide is None or g[1] < wide[0][1]):
+            wide = (g, sp)
+    group, last = [], None
+    for m in sorted(marks, key=lambda g: g[1]):
+        if last is not None and m[1] - last > 0.06 * sh:   # bullets further down belong to the body
+            break
+        hit = [(g, sp) for g, sp in texts if abs(g[1] - m[1]) <= 0.01 * sh and m[0] < g[0] <= m[0] + m[2] + 0.05 * sw]
+        if not hit:
+            break
+        group.append(min(hit, key=lambda t: t[0][0])[1])
+        last = m[1]
+    if wide is not None and (not group or wide[0][1] < _xfrm(group[0])[1] - 0.01 * sh):
+        return [wide[1]]
+    return group
+
+
+def governing_shape(root, sw: float, sh: float):
+    """The first governing shape (see governing_lines), or None."""
+    lines = governing_lines(root, sw, sh)
+    return lines[0] if lines else None
 
 
 def _gov_pt(root, sw, sh) -> float | None:
-    gov = governing_shape(root, sw, sh)
-    return max(s for s, _ in _runs_pt(gov)) if gov is not None else None
+    lines = governing_lines(root, sw, sh)
+    return max(s for sp in lines for s, _ in _runs_pt(sp)) if lines else None
 
 
 def _body_els(root, sw, sh):
     """(element, lines, largest size pt) for body text under the governing line: shapes and table cells."""
-    gov = governing_shape(root, sw, sh)
-    if gov is None:
+    lines = governing_lines(root, sw, sh)
+    if not lines:
         return
-    gy = _xfrm(gov)[1]
+    gy = max(_xfrm(sp)[1] for sp in lines)
     for sp in root.iter("{%s}sp" % NS["p"]):
         g = _xfrm(sp)
-        if sp is gov or g is None or g[1] <= gy or not _runs_pt(sp):
+        if any(sp is x for x in lines) or g is None or g[1] <= gy or not _runs_pt(sp):
             continue
         bp = _q(sp, "p:txBody/a:bodyPr")
         ins = sum(int(bp.get(k, 91440)) / PT for k in ("lIns", "rIns")) if bp is not None else 14.4
@@ -1904,6 +1942,12 @@ def oversize_check(root, sw: float, sh: float, page: int, body: float | None) ->
     """CB22: multi-line body text larger than the governing line or the deck body size + 2 pt."""
     cap = size_cap(root, sw, sh, body)
     if cap is None:
+        return []
+    # A governing line sits under the page title. With no text above it the slide is a cover (its small
+    # English line was taken for the governing line and the 24 pt cover title reported, 2026-12-13).
+    top_y = _xfrm(governing_lines(root, sw, sh)[0])[1] if governing_lines(root, sw, sh) else None
+    if top_y is not None and not any(_runs_pt(sp) and (g := _xfrm(sp)) and g[1] < top_y - 2
+                                     for sp in root.iter("{%s}sp" % NS["p"])):
         return []
     big = [(n, s) for _, n, s in _body_els(root, sw, sh) if n >= 2 and s > cap + 0.01]
     if not big:
