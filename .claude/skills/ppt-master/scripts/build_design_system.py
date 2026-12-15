@@ -37,6 +37,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from bundle_privacy import mask_tree  # noqa: E402
 from console_encoding import configure_utf8_stdio  # noqa: E402
 
 # scripts/build_design_system.py: [0]=scripts [1]=ppt-master [2]=skills [3]=.claude [4]=repo
@@ -317,6 +318,7 @@ def build(out_dir: Path, fonts: bool = False) -> Path:
     for name in REFERENCE_DOCS:
         shutil.copy2(STYLE_DIR / name, ref / name)
     cards = write_previews(bundle, tokens)
+    mask_tree(bundle)
     version = {"name": BUNDLE_NAME, "commit": _git_commit(), "hash": content_hash(bundle),
                "standard": f"v{standard.get('version')} rev.{standard.get('revision')}", "cards": cards}
     write_readme(bundle, tokens, standard, version, fonts)

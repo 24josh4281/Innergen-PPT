@@ -6,8 +6,8 @@ Packages the INNerGEN deck pipeline as a standalone `innergen-deck` skill that
 claude.ai chat / Cowork can run inside its sandbox (Settings → Capabilities →
 Skills → Upload skill). The bundle carries the chat procedure
 (chat_skill/SKILL.chat.md), the export engine's import closure
-(svg_to_pptx, svg_quality_checker, innergen_qaqc, innergen_story_check, content_balance_check), the four INNerGEN family
-templates (오리지널 · 뉴 교육/강의 · 뉴 사업/회사 소개 · 이너캐리), per-family base spec locks, and the INNerGEN rule documents. The
+(svg_to_pptx, svg_quality_checker, innergen_qaqc, innergen_story_check, content_balance_check), the five INNerGEN family
+templates (네이비 헤더 · 블루 바 · 라임 포인트 · 다크 커버 · 이너캐리), per-family base spec locks, and the INNerGEN rule documents. The
 repository pipeline itself is unchanged; this only copies from it.
 
 Usage:
@@ -35,6 +35,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from bundle_privacy import mask_tree  # noqa: E402
 from console_encoding import configure_utf8_stdio  # noqa: E402
 
 # scripts/build_chat_skill.py: [0]=scripts [1]=ppt-master [2]=skills [3]=.claude [4]=repo
@@ -61,6 +62,7 @@ STYLE_DOCS = (
     "content-requirements-v25.md", "content-requirements-v25.json",
     "content-principles-v32.md", "content-principles-v32.json", "content-review-v32.md",
     "task-background-v35.md", "task-package-by-type-v36.md",
+    "business-wording-v38.json", "governing-modes-v40.md",
 )
 ENGINE_DOCS = ("shared-standards.md", "executor-cheatcard.md", "semantic-svg.md")
 _IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc")
@@ -69,7 +71,9 @@ MAX_SKILL_FILES = 200  # claude.ai rejects skill ZIPs with more files
 
 def _local_modules() -> tuple[set[str], set[str]]:
     """Top-level script modules and package directories the entry scripts import."""
-    finder = modulefinder.ModuleFinder(path=[str(_SCRIPTS_DIR)] + sys.path)
+    # Search the scripts folder only: walking sys.path crawls every installed package
+    # and crashes when one of them imports a namespace package (no loader).
+    finder = modulefinder.ModuleFinder(path=[str(_SCRIPTS_DIR)])
     for entry in ENTRY_SCRIPTS:
         finder.run_script(str(_SCRIPTS_DIR / entry))
     modules: set[str] = set(ENTRY_SCRIPTS)
@@ -128,6 +132,8 @@ def build(out_dir: Path) -> Path:
         shutil.copy2(REPO_ROOT / "docs" / "styles" / "innergen" / name, refs / name)
     for name in ENGINE_DOCS:
         shutil.copy2(SKILL_ROOT / "references" / name, refs / name)
+
+    mask_tree(bundle)
 
     # claude.ai expects the ZIP to contain the skill folder, not loose files.
     archive = out_dir / f"{SKILL_NAME}.zip"

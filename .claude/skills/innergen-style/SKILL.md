@@ -6,7 +6,7 @@ description: Apply the locally extracted INNerGEN presentation design whenever a
 ## Local package update (2026-10-23)
 
 Read `.claude/skills/ppt-master/workflows/routing.md` first. New named-style
-decks use its local package route and pinned runtime; follow that route's
+decks use its local package route and built package; follow that route's
 recommended-default intake, its single Confirm UI outline page and its checks.
 The older adapter rules below remain applicable to the full repository pipeline
 and existing project edits, and add no further confirmation stops to the

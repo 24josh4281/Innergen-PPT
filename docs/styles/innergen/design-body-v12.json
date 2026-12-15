@@ -24,32 +24,32 @@
     "source_files": [
       {
         "file": "atlas.html",
-        "source_path": "C:\\Users\\user\\Downloads\\atlas.html",
+        "source_path": "atlas.html",
         "sha256": "dd18dbd2fbb0e66a21389eba00d952654872cc17dbeb3505e0471c6556a4aafd"
       },
       {
         "file": "TEST_REPORT.md",
-        "source_path": "C:\\Users\\user\\Downloads\\TEST_REPORT.md",
+        "source_path": "TEST_REPORT.md",
         "sha256": "9a466919fbfb411bbd5c5e929070c0208feaf063f15b20f1afa6671ce51e6c97"
       },
       {
         "file": "MASTER_PROMPT.md",
-        "source_path": "C:\\Users\\user\\Downloads\\MASTER_PROMPT.md",
+        "source_path": "MASTER_PROMPT.md",
         "sha256": "dca57cfcc7eb4900df4a5ccbb3c1611b53ff80f3af53aff29eb40e249d0b0638"
       },
       {
         "file": "CONTENT_PLAYBOOK_KO.md",
-        "source_path": "C:\\Users\\user\\Downloads\\CONTENT_PLAYBOOK_KO.md",
+        "source_path": "CONTENT_PLAYBOOK_KO.md",
         "sha256": "4e225624633fca55f7fc5076d1a5e67d75a6b4f7d014a9fc129aa090395b78a6"
       },
       {
         "file": "consulting_slide_prompt_system.json",
-        "source_path": "C:\\Users\\user\\Downloads\\consulting_slide_prompt_system.json",
+        "source_path": "consulting_slide_prompt_system.json",
         "sha256": "37a14c1227b0777f0e433e459fe29390785944a935d0a20ac04f99dbffd70000"
       },
       {
         "file": "consulting_slide_design_guide.md",
-        "source_path": "C:\\Users\\user\\Downloads\\consulting_slide_design_guide.md",
+        "source_path": "consulting_slide_design_guide.md",
         "sha256": "23cfa3c1400d01f27e345be10cdfeb269a0c5ff3f30aefa7f801fba9f4bda385"
       }
     ],

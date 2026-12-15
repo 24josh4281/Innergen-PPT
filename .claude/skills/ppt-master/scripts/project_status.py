@@ -6,7 +6,7 @@ Scans every deck project under projects/ and reports how far each one has
 progressed (source -> plan -> confirm -> author -> QA -> export), whether the
 latest PPTX is older than the working SVGs, and which decks have stalled.
 Writes a JSON snapshot for agents and a self-contained HTML board for people.
-The CODEX hub (B:/CODEX/_HUB/hub.py) imports collect() for its Slide Master tab.
+An external hub script can import collect() to show the same board.
 
 Usage:
     python3 scripts/project_status.py [projects_dir] [--json OUT] [--html OUT] [--print]

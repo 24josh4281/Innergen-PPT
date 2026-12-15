@@ -37,7 +37,7 @@ not make a direct route inherit the main SVG skill.
 
 For a new deck explicitly requesting INNerGEN/이너젠 or INNerCarry/이너캐리,
 select [innergen-package.md](./innergen-package.md) as the execution owner before
-the generic main-route matrix. Read that owner and its pinned package SKILL.md;
+the generic main-route matrix. Read that owner and the package SKILL.md it builds;
 do not load the main SVG owner's workflow. The owner opens the Confirm UI
 outline page itself (its "Confirmation page" section, user decision 2026-11-06).
 Existing project resumes, supplied PPTX editing/template operations, explicit

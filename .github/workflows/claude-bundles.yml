@@ -12,6 +12,7 @@ on:
       - ".claude/skills/ppt-master/scripts/**"
       - ".claude/skills/ppt-master/references/**"
       - ".claude/skills/ppt-master/templates/decks/innergen/**"
+      - ".claude/skills/ppt-master/templates/decks/innergen_final_report/**"
       - ".claude/skills/ppt-master/templates/decks/innergen_lecture/**"
       - ".claude/skills/ppt-master/templates/decks/innergen_business/**"
       - ".claude/skills/ppt-master/templates/decks/innercarry/**"

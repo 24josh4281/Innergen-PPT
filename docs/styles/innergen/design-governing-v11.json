@@ -1,7 +1,7 @@
 {
   "schema": "innergen_design_profile.v11",
   "name": "이너젠 교육자료 거버닝 메시지 v11",
-  "reference": "C:/Users/user/OneDrive/문서/바탕 화면/(이너젠) 이너젠 및 이너캐리 소개 자료_260916_v4.2.pptx",
+  "reference": "(이너젠) 이너젠 및 이너캐리 소개 자료_260916_v4.2.pptx",
   "reference_scope": "design only; source facts remain existing KSSB educational material",
   "reference_native_canvas_inches": [
     15,

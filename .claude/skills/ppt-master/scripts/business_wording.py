@@ -21,6 +21,9 @@ from pathlib import Path
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 _REPO = _SCRIPTS_DIR.parents[min(3, len(_SCRIPTS_DIR.parents) - 1)]
 LEXICON_PATH = _REPO / "docs/styles/innergen/business-wording-v38.json"
+# Standalone skill bundles (build_chat_skill.py) ship the word list beside the skill.
+if not LEXICON_PATH.is_file():
+    LEXICON_PATH = _SCRIPTS_DIR.parent / "references/business-wording-v38.json"
 
 
 @lru_cache(maxsize=1)
