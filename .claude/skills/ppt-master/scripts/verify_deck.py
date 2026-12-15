@@ -223,7 +223,7 @@ def _powerpoint_running() -> bool:
         return False
     try:
         check = subprocess.run(["tasklist", "/FI", "IMAGENAME eq POWERPNT.EXE", "/NH"],
-                               capture_output=True, text=True, timeout=15)
+                               capture_output=True, text=True, errors="replace", timeout=15)
         if check.returncode != 0 or check.stderr.strip():
             return True  # access denied is unknown, never evidence that Office is closed
         out = check.stdout
