@@ -36,3 +36,6 @@ output/
 tmp/
 .bkit/
 .claude.zip
+
+# Private client names for the bundle mask (never commit)
+.claude/local/

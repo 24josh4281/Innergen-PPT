@@ -1,25 +1,35 @@
 """Replace past client names in the upload bundles (claude.ai, Claude Design, ChatGPT).
 
-The rule documents keep client names as change history. The bundles are handed to
-other people, so the builders call mask_tree() on the finished folder before
-zipping it. Rule values, field names and identifiers are not touched.
+Tracked files use neutral labels only. The names themselves live in an untracked
+local file (.claude/local/private_names.json), so this module never carries them:
+
+    {"names": [["<regex>", "<label>"], ...], "family_aliases": {"<old id>": "<current id>"}}
+
+The builders call mask_tree() on the finished folder before zipping it as a safety
+net. Without the local file nothing is masked. Order matters: longer names first.
 
 Dependencies:
     None (standard library only)
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 TEXT_SUFFIXES = {".md", ".json", ".py", ".txt", ".svg", ".html", ".css", ".yaml", ".yml"}
-# Order matters: longer names first.
-CLIENT_NAMES = (
-    (re.compile(r"고객사 B|고객사 B|고객사 B|고객사 B|고객사 B(?!졸)"), "고객사 B"),
-    (re.compile(r"ClientB|ClientB"), "ClientB"),
-    (re.compile(r"(?<![A-Za-z])고객사 A(?![A-Za-z])"), "고객사 A"),
-    (re.compile(r"(?<![A-Za-z])고객사 C(?![A-Za-z])"), "고객사 C"),
-)
+
+
+def load_private() -> dict:
+    """Return the local private-name settings, or an empty dict when there are none."""
+    parents = Path(__file__).resolve().parents
+    if len(parents) < 5:
+        return {}
+    path = parents[4] / ".claude" / "local" / "private_names.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+CLIENT_NAMES = tuple((re.compile(pattern), label) for pattern, label in load_private().get("names", []))
 
 
 def mask_text(text: str) -> str:

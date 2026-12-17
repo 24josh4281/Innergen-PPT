@@ -732,6 +732,14 @@ def detect_register(ending: str, rules: dict) -> str:
     return "noun"
 
 
+def local_family_aliases() -> dict[str, str]:
+    """Old family ids kept by local projects, from the untracked .claude/local/private_names.json."""
+    path = REPO / ".claude/local/private_names.json"
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8")).get("family_aliases", {})
+
+
 def detect_family(pages: list[Page], declared: str | None, rules: dict) -> str:
     """A family with chrome variants (lecture v22/v20, original frames a·b / c / d)
     is resolved to the variant whose title baseline and size the content pages use;
@@ -815,6 +823,8 @@ def run(project: Path, deck_type: str | None, register: str, family: str | None,
         except Exception:  # noqa: BLE001
             content_detail = None
     no_number: list[int] = []
+    if family not in rules["families"]:
+        family = local_family_aliases().get(family, family)
     family = detect_family(pages, family, rules)
     fam = _inherit_balance(rules["families"][family], rules)
     for p in pages:
